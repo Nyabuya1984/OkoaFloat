@@ -2,3 +2,5 @@
 **/.env.*
 !**/.env.example
 node_modules
+backend/venv/
+__pycache__/
