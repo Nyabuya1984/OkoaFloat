@@ -32,10 +32,6 @@ class DepartmentAssignmentHistory(db.Model):
             "active_department_manager_key",
             name="uq_active_department_manager_per_department",
         ),
-        db.UniqueConstraint(
-            "active_team_leader_key",
-            name="uq_active_team_leader_per_department",
-        ),
     )
 
     id = db.Column(db.Integer, primary_key=True)
@@ -57,7 +53,11 @@ class DepartmentAssignmentHistory(db.Model):
     assigned_by_id = db.Column(
         db.Integer, db.ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
-    started_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    started_at = db.Column(
+        db.DateTime,
+        nullable=False,
+        default=lambda: datetime.utcnow().replace(microsecond=0),
+    )
     ended_at = db.Column(db.DateTime, nullable=True)
     active_general_manager_key = db.Column(
         db.Integer,
@@ -119,6 +119,7 @@ class LeaveApprovalStep(db.Model):
         nullable=True,
     )
     decision = db.Column(db.String(20), nullable=False)
+    channel = db.Column(db.String(16), nullable=False, default="PORTAL")
     decision_comment = db.Column(db.Text, nullable=True)
     signature = db.Column(db.String(160), nullable=True)
     decided_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
@@ -140,6 +141,11 @@ class AgentLocation(db.Model):
     department_id = db.Column(
         db.Integer, db.ForeignKey("departments.id", ondelete="SET NULL"), nullable=True
     )
+    territory_id = db.Column(
+        db.Integer,
+        db.ForeignKey("sales_tracking_territories.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     latitude = db.Column(db.Float, nullable=False)
     longitude = db.Column(db.Float, nullable=False)
     accuracy_meters = db.Column(db.Float, nullable=True)
@@ -149,6 +155,7 @@ class AgentLocation(db.Model):
 
     user = db.relationship("User")
     department = db.relationship("Department")
+    territory = db.relationship("SalesTrackingTerritory")
 
 
 class AgentLocationSharing(db.Model):
@@ -158,6 +165,18 @@ class AgentLocationSharing(db.Model):
         db.Integer, db.ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
     )
     is_enabled = db.Column(db.Boolean, nullable=False, default=False)
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+    user = db.relationship("User")
+
+
+class AgentLocationPermission(db.Model):
+    __tablename__ = "agent_location_permissions"
+
+    user_id = db.Column(
+        db.Integer, db.ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    permission_status = db.Column(db.String(16), nullable=False)
     updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
 
     user = db.relationship("User")

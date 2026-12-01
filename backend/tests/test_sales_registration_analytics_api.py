@@ -1,8 +1,14 @@
+import io
+import zipfile
 from datetime import date, timedelta
+
+from openpyxl import load_workbook
 
 from app.extensions import db
 from app.models import (
+    AuditLog,
     DepartmentAssignmentHistory,
+    MFloatMessageTemplate,
     SalesDailyReport,
     User,
 )
@@ -102,6 +108,46 @@ def test_registration_analytics_rejects_invalid_filters(client, rbac_tokens):
     assert response.get_json()["error"]["message"]
 
 
+def test_registration_records_include_legacy_report_data_details(
+    client, app, rbac_tokens
+):
+    with app.app_context():
+        employee = User.query.filter_by(email="rbac.sales@example.test").one()
+        db.session.add(SalesDailyReport(
+            employee_id=employee.id,
+            agent_name="",
+            business_location=None,
+            date_visited=date(2026, 4, 8),
+            registration_date=None,
+            customer_type="agent",
+            outcome="interested",
+            documents={},
+            report_data={
+                "agent_name": "Kiambukuta Mamu",
+                "business_location": "Nairobi",
+                "registration_date": "2026-04-08",
+                "documents": {"company_kra_pin": True},
+                "witness_name": "Witness",
+                "witness_id_number": "ID-1",
+                "witness_phone": "0700000000",
+            },
+        ))
+        db.session.commit()
+
+    response = client.get(
+        "/api/sales/analytics/registration-records?metric=incomplete"
+        "&visit_date=2026-04-08",
+        headers=_headers(rbac_tokens["sales"]),
+    )
+    assert response.status_code == 200, response.get_json()
+    rows = response.get_json()["data"]["rows"]
+    assert len(rows) == 1
+    assert rows[0]["agent_name"] == "Kiambukuta Mamu"
+    assert rows[0]["business_location"] == "Nairobi"
+    assert rows[0]["registration_date"] == "2026-04-08"
+    assert next(doc for doc in rows[0]["documents"] if doc["key"] == "company_kra_pin")["submitted"]
+
+
 def test_manager_performance_and_reports_are_scoped_to_sales_hierarchy(
     client, app, rbac_tokens, admin_token
 ):
@@ -152,6 +198,7 @@ def test_manager_performance_and_reports_are_scoped_to_sales_hierarchy(
             witness_name="Witness",
             witness_id_number="ID-1",
             witness_phone="0700000000",
+            contact_phone="+254700001097",
             report_data={},
         ))
         db.session.add(SalesDailyReport(
@@ -162,6 +209,7 @@ def test_manager_performance_and_reports_are_scoped_to_sales_hierarchy(
             customer_type="agent",
             outcome="ready_to_register",
             documents={},
+            contact_phone="+254700001098",
             report_data={},
         ))
         db.session.commit()
@@ -185,7 +233,55 @@ def test_manager_performance_and_reports_are_scoped_to_sales_hierarchy(
     assert performance_data["total_complete"] == 1
     assert len(performance_data["rows"]) == 1
     assert performance_data["rows"][0]["employee_id"] == employee_id
-
+    workbook_export = client.get(
+        "/api/sales/analytics/employee-performance/export.xlsx"
+        "?from=2026-04-01&to=2026-04-07&category=agent",
+        headers=team_headers,
+    )
+    assert workbook_export.status_code == 200, workbook_export.get_json()
+    with zipfile.ZipFile(io.BytesIO(workbook_export.data)) as workbook:
+        assert any(
+            name.startswith("xl/pivotTables/pivotTable") and name.endswith(".xml")
+            for name in workbook.namelist()
+        )
+        workbook_xml = workbook.read("xl/workbook.xml").decode("utf-8")
+        assert "Analysis &amp; Performance" in workbook_xml
+        assert "Pivot Analysis" in workbook_xml
+    individual_csv = client.get(
+        "/api/sales/analytics/employee-performance/export.csv"
+        f"?from=2026-04-01&to=2026-04-07&employee_id={employee_id}",
+        headers=team_headers,
+    )
+    assert individual_csv.status_code == 200
+    assert b"employee_id,employee_name" in individual_csv.data
+    assert b"RBAC sales" in individual_csv.data
+    assert b"Other Sales Employee" not in individual_csv.data
+    individual_workbook_export = client.get(
+        "/api/sales/analytics/employee-performance/export.xlsx"
+        f"?from=2026-04-01&to=2026-04-07&employee_id={employee_id}",
+        headers=team_headers,
+    )
+    assert individual_workbook_export.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(individual_workbook_export.data)) as workbook:
+        assert any(
+            name.startswith("xl/pivotTables/pivotTable") and name.endswith(".xml")
+            for name in workbook.namelist()
+        )
+    individual_workbook = load_workbook(
+        io.BytesIO(individual_workbook_export.data), data_only=True
+    )
+    assert individual_workbook.sheetnames[:2] == ["Registrations", "Pivot Analysis"]
+    assert individual_workbook.active.title == "Registrations"
+    assert individual_workbook["Registrations"]["F2"].value == "Completed Shop"
+    assert individual_workbook["Pivot Analysis"].max_row >= 2
+    registration_records = client.get(
+        "/api/sales/analytics/registration-records?metric=complete",
+        headers=team_headers,
+    )
+    assert registration_records.status_code == 200, registration_records.get_json()
+    complete_record = registration_records.get_json()["data"]["rows"][0]
+    assert complete_record["agent_name"] == "Completed Shop"
+    assert complete_record["contact_phone"] == "+254700001097"
     team_reports = client.get("/api/sales/reports", headers=team_headers)
     assert team_reports.status_code == 200, team_reports.get_json()
     assert [row["agent_name"] for row in team_reports.get_json()["data"]] == [
@@ -315,6 +411,147 @@ def test_manager_performance_and_reports_are_scoped_to_sales_hierarchy(
     assert [row["agent_name"] for row in drilldown.get_json()["data"]["rows"]] == [
         "Completed Shop"
     ]
+
+
+def test_employee_performance_excel_can_exclude_the_pivot_table(
+    client, app, rbac_tokens, monkeypatch
+):
+    with app.app_context():
+        employee = User.query.filter_by(email="rbac.sales@example.test").one()
+        db.session.add(SalesDailyReport(
+            employee_id=employee.id,
+            agent_name="Pivot-free Shop",
+            business_location="Nairobi",
+            date_visited=date(2026, 4, 3),
+            registration_date=date(2026, 4, 3),
+            completion_date=date(2026, 4, 4),
+            customer_type="agent",
+            outcome="ready_to_register",
+            documents={
+                "certificate_of_incorporation": True,
+                "company_kra_pin": True,
+                "six_months_commission": True,
+                "owners_directors_national_ids": True,
+                "cr12_directors": True,
+            },
+            report_data={},
+        ))
+        db.session.commit()
+
+    pivot_calls = []
+    monkeypatch.setattr(
+        "app.api.sales.add_native_registration_pivot",
+        pivot_calls.append,
+    )
+    response = client.get(
+        "/api/sales/analytics/employee-performance/export.xlsx"
+        "?include_pivot_table=false",
+        headers=_headers(rbac_tokens["team_leader"]),
+    )
+    assert response.status_code == 200, response.get_json()
+    assert pivot_calls == []
+
+    with zipfile.ZipFile(io.BytesIO(response.data)) as workbook:
+        assert not any(name.startswith("xl/pivotTables/") for name in workbook.namelist())
+    workbook = load_workbook(io.BytesIO(response.data), read_only=True, data_only=True)
+    assert workbook.sheetnames == ["Registrations", "Analysis & Performance"]
+    assert workbook.active.title == "Registrations"
+    assert workbook["Registrations"]["F2"].value == "Pivot-free Shop"
+    workbook.close()
+
+    invalid_option = client.get(
+        "/api/sales/analytics/employee-performance/export.xlsx"
+        "?include_pivot_table=maybe",
+        headers=_headers(rbac_tokens["team_leader"]),
+    )
+    assert invalid_option.status_code == 422
+
+
+def test_manager_can_archive_and_restore_registration_reports(client, app, rbac_tokens):
+    with app.app_context():
+        employee = User.query.filter_by(email="rbac.sales@example.test").one()
+        db.session.add_all([
+            SalesDailyReport(
+                employee_id=employee.id,
+                agent_name="Archive Complete Shop",
+                business_location="Nairobi",
+                date_visited=date(2026, 4, 3),
+                completion_date=date(2026, 4, 4),
+                customer_type="agent",
+                outcome="ready_to_register",
+                documents={
+                    "certificate_of_incorporation": True,
+                    "company_kra_pin": True,
+                    "six_months_commission": True,
+                    "owners_directors_national_ids": True,
+                    "cr12_directors": True,
+                },
+                witness_name="Witness",
+                witness_id_number="ID-1",
+                witness_phone="0700000000",
+                report_data={},
+            ),
+            SalesDailyReport(
+                employee_id=employee.id,
+                agent_name="Archive Incomplete Shop",
+                business_location="Nairobi",
+                date_visited=date(2026, 4, 3),
+                customer_type="sub_agent",
+                outcome="ready_to_register",
+                documents={},
+                witness_name="",
+                witness_id_number="",
+                witness_phone="",
+                report_data={},
+            ),
+        ])
+        db.session.commit()
+        employee_id = employee.id
+
+    headers = _headers(rbac_tokens["team_leader"])
+    archived = client.post(
+        f"/api/sales/analytics/employee-performance/{employee_id}/archive"
+        "?from=2026-04-01&to=2026-04-10",
+        headers=headers,
+    )
+    assert archived.status_code == 200, archived.get_json()
+    assert archived.get_json()["data"]["archived_count"] == 2
+
+    active_performance = client.get(
+        "/api/sales/analytics/employee-performance?from=2026-04-01&to=2026-04-10",
+        headers=headers,
+    )
+    assert active_performance.status_code == 200, active_performance.get_json()
+    active_row = next(
+        row for row in active_performance.get_json()["data"]["rows"]
+        if row["employee_id"] == employee_id
+    )
+    assert active_row["complete"] == 0
+    assert active_row["incomplete"] == 0
+
+    archive_view = client.get(
+        "/api/sales/analytics/registration-records?metric=visited&archived=true"
+        "&employee_id=" + str(employee_id),
+        headers=headers,
+    )
+    assert archive_view.status_code == 200, archive_view.get_json()
+    archived_rows = archive_view.get_json()["data"]["rows"]
+    assert len(archived_rows) == 2
+    assert all(row["is_archived"] for row in archived_rows)
+
+    restored = client.post(
+        f"/api/sales/analytics/registration-records/{archived_rows[0]['id']}/restore",
+        headers=headers,
+    )
+    assert restored.status_code == 200, restored.get_json()
+    assert restored.get_json()["data"]["is_archived"] is False
+
+    remaining_archive = client.get(
+        "/api/sales/analytics/registration-records?metric=visited&archived=true"
+        "&employee_id=" + str(employee_id),
+        headers=headers,
+    )
+    assert remaining_archive.get_json()["data"]["total_rows"] == 1
 
 
 def test_record_detail_filters_weekday_outcome_and_unknown_document_state_is_pending(
@@ -483,3 +720,183 @@ def test_view_only_registration_record_does_not_expose_witness_id_or_phone(
     assert record["witness_name"] == "Witness"
     assert "witness_id_number" not in record
     assert "witness_phone" not in record
+
+
+def test_sales_registration_delete_requires_manager_and_writes_audit_log(
+    client, app, rbac_tokens
+):
+    with app.app_context():
+        employee = User.query.filter_by(email="rbac.sales@example.test").one()
+        report = SalesDailyReport(
+            employee_id=employee.id,
+            agent_name="Registration to delete",
+            business_location="Nairobi",
+            date_visited=date(2026, 4, 5),
+            customer_type="agent",
+            outcome="ready_to_register",
+            documents={},
+            report_data={},
+        )
+        db.session.add(report)
+        db.session.commit()
+        report_id = report.id
+        employee_id = employee.id
+
+    denied = client.delete(
+        f"/api/sales/reports/{report_id}",
+        headers=_headers(rbac_tokens["sales"]),
+    )
+    assert denied.status_code == 403
+
+    deleted = client.delete(
+        f"/api/sales/reports/{report_id}",
+        headers=_headers(rbac_tokens["team_leader"]),
+    )
+    assert deleted.status_code == 200, deleted.get_json()
+    assert deleted.get_json()["data"]["id"] == report_id
+    with app.app_context():
+        assert db.session.get(SalesDailyReport, report_id) is None
+        assert AuditLog.query.filter_by(
+            action="sales_report_deleted",
+            entity="SalesDailyReport",
+            entity_id=str(report_id),
+        ).one()
+        second_report = SalesDailyReport(
+            employee_id=employee_id,
+            agent_name="General manager deletion",
+            business_location="Nairobi",
+            date_visited=date(2026, 4, 6),
+            customer_type="agent",
+            outcome="ready_to_register",
+            documents={},
+            report_data={},
+        )
+        db.session.add(second_report)
+        db.session.commit()
+        second_report_id = second_report.id
+
+    general_manager_deleted = client.delete(
+        f"/api/sales/reports/{second_report_id}",
+        headers=_headers(rbac_tokens["general_manager"]),
+    )
+    assert general_manager_deleted.status_code == 200, general_manager_deleted.get_json()
+
+
+def test_registration_reminder_always_includes_document_and_customer_support_details(
+    client, app, rbac_tokens, monkeypatch
+):
+    with app.app_context():
+        employee = User.query.filter_by(email="rbac.sales@example.test").one()
+        report = SalesDailyReport(
+            employee_id=employee.id,
+            agent_name="Reminder Test Agent",
+            business_owner_name="Agent Owner",
+            contact_phone=None,
+            business_location="Nairobi",
+            date_visited=date(2026, 4, 7),
+            customer_type="agent",
+            outcome="ready_to_register",
+            documents={},
+            report_data={"contact_phone": "+254700001097"},
+        )
+        db.session.add(report)
+        db.session.commit()
+        report_id = report.id
+
+    sent_messages = []
+    import app.api.sales as sales_api
+
+    monkeypatch.setattr(
+        sales_api,
+        "send_sms",
+        lambda phone, message: sent_messages.append((phone, message)) or (True, None),
+    )
+    response = client.post(
+        f"/api/sales/analytics/registration-records/{report_id}/reminder",
+        headers=_headers(rbac_tokens["team_leader"]),
+        json={},
+    )
+    assert response.status_code == 200, response.get_json()
+    message = response.get_json()["data"]["message"]
+    assert sent_messages[0][1] == message
+    assert message.startswith("Hello Agent Owner, this is a reminder from Okoa Float.")
+    assert all(
+        document in message
+        for document in response.get_json()["data"]["missing_documents"]
+    )
+    assert "infor@okoafloat.com" in message
+    expected_footer = (
+        "Send documents to infor@okoafloat.com. For more info,visit:www.okoafloat.com. "
+        "Customer care: +254 703 777 555"
+    )
+    assert message.endswith(expected_footer)
+    assert "More info: https://www.okoafloat.com/" not in message
+    assert response.get_json()["data"]["missing_documents"]
+    record_details = client.get(
+        "/api/sales/analytics/registration-records?metric=incomplete"
+        "&visit_date=2026-04-07",
+        headers=_headers(rbac_tokens["team_leader"]),
+    )
+    assert record_details.status_code == 200, record_details.get_json()
+    reminder_record = record_details.get_json()["data"]["rows"][0]
+    assert reminder_record["follow_up_done"] is True
+    assert reminder_record["follow_up_at"]
+
+
+def test_registration_reminder_templates_are_saved_to_manager_account(
+    client, app, rbac_tokens
+):
+    headers = _headers(rbac_tokens["team_leader"])
+    endpoint = "/api/sales/analytics/registration-reminder-templates"
+    legacy_footer = (
+        "Send documents to infor@okoafloat.com. More info: https://www.okoafloat.com/. "
+        "Customer care (24/7): +254 703 777 555 | info@okoafloat.com."
+    )
+    expected_footer = (
+        "Send documents to infor@okoafloat.com. For more info,visit:www.okoafloat.com. "
+        "Customer care: +254 703 777 555"
+    )
+    created = client.post(
+        endpoint,
+        headers=headers,
+        json={
+            "name": "Missing KRA PIN",
+            "body": f"Hello {{agent_name}}. Please send {{missing_documents}}.\n\n{legacy_footer}",
+        },
+    )
+    assert created.status_code == 201, created.get_json()
+    template = created.get_json()["data"]
+    assert template["body"].endswith(expected_footer)
+    assert legacy_footer not in template["body"]
+
+    with app.app_context():
+        saved_template = db.session.get(MFloatMessageTemplate, int(template["id"]))
+        saved_template.body = f"Hello {{agent_name}}. Please send {{missing_documents}}.\n\n{legacy_footer}"
+        db.session.commit()
+
+    listed = client.get(endpoint, headers=headers)
+    assert listed.status_code == 200, listed.get_json()
+    listed_template = listed.get_json()["data"][0]
+    assert listed_template["id"] == template["id"]
+    assert listed_template["body"].endswith(expected_footer)
+    assert legacy_footer not in listed_template["body"]
+
+    updated = client.patch(
+        f"{endpoint}/{template['id']}",
+        headers=headers,
+        json={"name": "Updated reminder"},
+    )
+    assert updated.status_code == 200, updated.get_json()
+    assert updated.get_json()["data"]["name"] == "Updated reminder"
+    assert updated.get_json()["data"]["body"].endswith(expected_footer)
+
+    other_manager_templates = client.get(
+        endpoint,
+        headers=_headers(rbac_tokens["department_manager"]),
+    )
+    assert other_manager_templates.status_code == 200
+    assert other_manager_templates.get_json()["data"] == []
+
+    deleted = client.delete(f"{endpoint}/{template['id']}", headers=headers)
+    assert deleted.status_code == 200, deleted.get_json()
+    assert client.get(endpoint, headers=headers).get_json()["data"] == []

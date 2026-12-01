@@ -19,19 +19,19 @@ def make_user(role, is_superuser=False):
     [
         ("employee", False, 1),
         ("manager", False, 2),
-        ("hr_admin", False, 3),
-        ("hr_admin", True, SUPERUSER_TIER),
+        ("SYSTEM_ADMIN", False, SUPERUSER_TIER),
+        ("super_admin", False, SUPERUSER_TIER),
     ],
 )
 def test_user_tier_matches_frozen_roles(role, is_superuser, expected):
     assert user_tier(make_user(role, is_superuser)) == expected
 
 
-def test_invalid_role_has_no_tier():
-    assert user_tier(make_user("invalid")) == 0
-    assert ROLE_TIERS == {"employee": 1, "manager": 2, "hr_admin": 3}
+def test_unknown_role_falls_back_to_employee_tier():
+    assert user_tier(make_user("invalid")) == ROLE_TIERS["EMPLOYEE"]
+    assert ROLE_TIERS == {"EMPLOYEE": 1, "MANAGER": 2, "SYSTEM_ADMIN": 4}
 
 
-def test_superuser_flag_does_not_create_a_new_role():
+def test_legacy_superuser_flag_retains_system_administrator_privileges():
     user = make_user("manager", is_superuser=True)
-    assert user_tier(user) == ROLE_TIERS["manager"]
+    assert user_tier(user) == SUPERUSER_TIER

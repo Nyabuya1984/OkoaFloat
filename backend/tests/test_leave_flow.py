@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -12,7 +12,9 @@ from app.models import (
     Department,
     DepartmentAssignmentHistory,
     LeaveBalance,
+    LeaveApprovalStep,
     LeavePolicy,
+    LeaveRequest,
     LeaveType,
     User,
 )
@@ -61,6 +63,31 @@ def test_list_types(client, admin_token):
     assert len(response.get_json()["data"]) == 7
 
 
+def test_leave_history_includes_the_leave_type_name(client, session, admin_token):
+    employee = session.query(User).filter_by(phone_number="+254721143189").one()
+    leave_type = session.query(LeaveType).filter_by(code="SICK").one()
+    start_date = date.today() + timedelta(days=10)
+    session.add(LeaveRequest(
+        user_id=employee.id,
+        leave_type_id=leave_type.id,
+        start_date=start_date,
+        end_date=start_date,
+        days_requested=1,
+        reason="Medical appointment",
+        status="approved",
+        workflow_state="APPROVED",
+    ))
+    session.commit()
+
+    response = client.get(
+        "/api/leave/requests/history",
+        headers=_headers(admin_token),
+    )
+
+    assert response.status_code == 200
+    assert response.get_json()["data"][0]["type_name"] == leave_type.name
+
+
 def test_handover_users_lists_active_colleagues_without_current_user(client, session):
     admin = session.query(User).filter_by(phone_number="+254721143189").one()
     colleague = User(
@@ -98,6 +125,94 @@ def test_handover_users_lists_active_colleagues_without_current_user(client, ses
     ]
 
 
+def test_handover_users_excludes_colleagues_with_overlapping_approved_leave(
+    client, session, admin_token
+):
+    admin = session.query(User).filter_by(phone_number="+254721143189").one()
+    colleague = User(
+        employee_id="EMP-HANDOVER-ON-LEAVE",
+        full_name="Colleague On Leave",
+        email="handover.onleave@example.test",
+        phone_number="+254700000299",
+        role="employee",
+        is_active=True,
+        account_status="approved",
+    )
+    colleague.set_password("Pass@word1")
+    session.add(colleague)
+    session.flush()
+    session.add(LeaveRequest(
+        user_id=colleague.id,
+        leave_type_id=1,
+        start_date=date(2026, 12, 1),
+        end_date=date(2026, 12, 4),
+        days_requested=4,
+        reason="Annual leave",
+        status="approved",
+    ))
+    session.commit()
+
+    overlapping = client.get(
+        "/api/leave/handover-users?start_date=2026-12-03&end_date=2026-12-08",
+        headers=_headers(admin_token),
+    )
+    available = client.get(
+        "/api/leave/handover-users?start_date=2026-12-07&end_date=2026-12-11",
+        headers=_headers(admin_token),
+    )
+
+    assert overlapping.status_code == 200
+    assert colleague.id not in {person["id"] for person in overlapping.get_json()["data"]}
+    assert available.status_code == 200
+    assert colleague.id in {person["id"] for person in available.get_json()["data"]}
+
+
+def test_leave_submission_rejects_handover_person_on_leave(client, session, rbac_tokens):
+    colleague = User(
+        employee_id="EMP-HANDOVER-CONFLICT",
+        full_name="Unavailable Colleague",
+        email="handover.conflict@example.test",
+        phone_number="+254700000300",
+        role="employee",
+        is_active=True,
+        account_status="approved",
+    )
+    colleague.set_password("Pass@word1")
+    session.add(colleague)
+    session.flush()
+    start_date = date.today() + timedelta(days=30)
+    while start_date.weekday() > 2:
+        start_date += timedelta(days=1)
+    end_date = start_date + timedelta(days=3)
+    session.add(LeaveRequest(
+        user_id=colleague.id,
+        leave_type_id=1,
+        start_date=start_date,
+        end_date=end_date,
+        days_requested=4,
+        reason="Annual leave",
+        status="approved",
+    ))
+    session.commit()
+
+    response = client.post(
+        "/api/leave/requests",
+        headers=_headers(rbac_tokens["sales"]),
+        json={
+            "leave_type_id": 1,
+            "start_date": start_date.isoformat(),
+            "end_date": end_date.isoformat(),
+            "reason": "Annual rest",
+            "contact_phone": "+254700000001",
+            "contact_email": "sales.employee@example.test",
+            "handover_user_id": colleague.id,
+        },
+    )
+
+    assert response.status_code == 409
+    assert "on leave during the requested dates" in response.get_json()["error"]
+
+
 def test_admin_can_configure_annual_leave_allocation(client, admin_token):
     response = client.patch(
         "/api/leave/admin/policies/1",
@@ -120,7 +235,7 @@ def test_admin_can_configure_annual_leave_allocation(client, admin_token):
     assert annual["notice_days_required"] == 10
 
 
-def test_admin_can_filter_employee_leave_history(client, admin_token):
+def test_admin_can_filter_employee_leave_history(client, admin_token, rbac_tokens):
     response = client.get(
         "/api/leave/admin/requests?year=2026&status=pending",
         headers=_headers(admin_token),
@@ -129,6 +244,13 @@ def test_admin_can_filter_employee_leave_history(client, admin_token):
     assert response.status_code == 200
     assert response.get_json()["pagination"]["page"] == 1
     assert "pages" in response.get_json()["pagination"]
+    report = client.get("/api/leave/reports/requests", headers=_headers(admin_token))
+    assert report.status_code == 200
+    employee_report = client.get(
+        "/api/leave/reports/requests",
+        headers=_headers(rbac_tokens["sales"]),
+    )
+    assert employee_report.status_code == 403
 
 
 def test_employee_cannot_view_admin_leave_history(client, login_with_otp):
@@ -149,8 +271,100 @@ def test_employee_cannot_view_admin_leave_history(client, login_with_otp):
     token = login_with_otp(employee.phone_number, "Pass@word1")
 
     response = client.get("/api/leave/admin/requests", headers=_headers(token))
+    report_response = client.get("/api/leave/reports/requests", headers=_headers(token))
 
     assert response.status_code == 403
+    assert report_response.status_code == 403
+
+
+def test_department_manager_can_review_archive_and_general_manager_can_delete_history(
+    client, session, rbac_tokens
+):
+    employee = session.query(User).filter_by(email="rbac.sales@example.test").one()
+    department_manager = session.query(User).filter_by(email="leave.manager2@example.test").one()
+    general_manager = session.query(User).filter_by(email="leave.manager1@example.test").one()
+    start_date = date.today() + timedelta(days=30)
+    leave_request = LeaveRequest(
+        user_id=employee.id,
+        leave_type_id=1,
+        start_date=start_date,
+        end_date=start_date + timedelta(days=2),
+        days_requested=3,
+        reason="Family commitment",
+        status="approved",
+        workflow_state="APPROVED",
+        department_manager_id=department_manager.id,
+        general_manager_id=general_manager.id,
+    )
+    session.add(leave_request)
+    session.flush()
+    session.add_all([
+        LeaveBalance(
+            user_id=employee.id,
+            leave_type_id=1,
+            year=start_date.year,
+            entitled_days=20,
+            used_days=2,
+            pending_days=0,
+            carried_over=1,
+        ),
+        LeaveApprovalStep(
+            leave_request_id=leave_request.id,
+            stage_role="department_manager",
+            actor_id=department_manager.id,
+            decision="approve",
+            decision_comment="Coverage confirmed",
+        ),
+    ])
+    session.commit()
+
+    report = client.get(
+        "/api/leave/reports/requests",
+        headers=_headers(rbac_tokens["department_manager"]),
+    )
+    assert report.status_code == 200
+    row = next(item for item in report.get_json()["data"] if item["user_id"] == employee.id)
+    assert row["reason"] == "Family commitment"
+    assert row["remaining_leave_days"] == 19
+    assert row["approval_steps"][0]["actor_name"] == department_manager.full_name
+    assert row["approval_steps"][0]["decision_comment"] == "Coverage confirmed"
+    general_manager_report = client.get(
+        "/api/leave/reports/requests",
+        headers=_headers(rbac_tokens["general_manager"]),
+    )
+    assert any(
+        item["id"] == leave_request.id
+        for item in general_manager_report.get_json()["data"]
+    )
+
+    archived = client.patch(
+        f"/api/leave/admin/requests/{leave_request.id}/archive",
+        headers=_headers(rbac_tokens["department_manager"]),
+        json={"archived": True},
+    )
+    assert archived.status_code == 200
+    denied_delete = client.delete(
+        f"/api/leave/admin/requests/{leave_request.id}",
+        headers=_headers(rbac_tokens["department_manager"]),
+    )
+    assert denied_delete.status_code == 403
+    restored = client.patch(
+        f"/api/leave/admin/requests/{leave_request.id}/archive",
+        headers=_headers(rbac_tokens["general_manager"]),
+        json={"archived": False},
+    )
+    assert restored.status_code == 200
+
+    deleted = client.delete(
+        f"/api/leave/admin/requests/{leave_request.id}",
+        headers=_headers(rbac_tokens["general_manager"]),
+    )
+    assert deleted.status_code == 200
+    assert session.get(LeaveRequest, leave_request.id) is None
+    assert AuditLog.query.filter_by(
+        action="leave_request_permanently_deleted",
+        entity_id=str(leave_request.id),
+    ).one()
 
 
 def test_admin_balance_adjustment_is_audited_and_updates_remaining_balance(client, admin_token):
@@ -176,7 +390,7 @@ def test_admin_balance_adjustment_is_audited_and_updates_remaining_balance(clien
             "year": 2026,
             "entitled_days": 24,
             "used_days": 5,
-            "reason": "Corrected HR allocation",
+            "reason": "Corrected Administration allocation",
         },
     )
 
@@ -194,7 +408,7 @@ def test_admin_balance_adjustment_is_audited_and_updates_remaining_balance(clien
     assert employee_balance["used_days"] == 5
     assert employee_balance["remaining_days"] == 19
     audit = AuditLog.query.filter_by(action="employee_leave_balance_adjusted").one()
-    assert audit.event_metadata["reason"] == "Corrected HR allocation"
+    assert audit.event_metadata["reason"] == "Corrected Administration allocation"
 
 
 def test_employee_cannot_manage_leave_policy(client, login_with_otp):
@@ -260,6 +474,109 @@ def test_submit_annual(client, rbac_tokens):
     assert response.get_json()["data"]["days_requested"] == 5.0
 
 
+def test_field_agent_with_stale_manager_link_uses_active_department_approvers(
+    client, session
+):
+    department = Department(name="Sales & Marketing Recovery")
+    general_manager = User(
+        employee_id="GM-LEAVE-FALLBACK",
+        full_name="Fallback General Manager",
+        email="leave.fallback.gm@example.test",
+        phone_number="+254700000287",
+        role="manager",
+        department="All",
+        is_active=True,
+        account_status="approved",
+    )
+    general_manager.set_password("GeneralManager@2026!")
+    session.add_all([department, general_manager])
+    session.flush()
+    session.add(DepartmentAssignmentHistory(
+        user_id=general_manager.id,
+        department_id=None,
+        department_name="All",
+        organizational_role="general_manager",
+        started_at=datetime(2020, 1, 1),
+    ))
+
+    department_manager = User(
+        employee_id="DM-LEAVE-FALLBACK",
+        full_name="Fallback Department Manager",
+        email="leave.fallback.dm@example.test",
+        phone_number="+254700000288",
+        role="manager",
+        department=department.name,
+        department_id=department.id,
+        manager_id=general_manager.id,
+        is_active=True,
+        account_status="approved",
+    )
+    department_manager.set_password("DepartmentManager@2026!")
+    session.add(department_manager)
+    session.flush()
+    session.add(DepartmentAssignmentHistory(
+        user_id=department_manager.id,
+        department_id=department.id,
+        department_name=department.name,
+        organizational_role="department_manager",
+        started_at=datetime(2020, 1, 1),
+    ))
+
+    stale_manager = User(
+        employee_id="STALE-TEAM-LEADER",
+        full_name="Stale Team Leader",
+        email="leave.fallback.stale@example.test",
+        phone_number="+254700000289",
+        role="employee",
+        department=department.name,
+        department_id=department.id,
+        manager_id=department_manager.id,
+        is_active=False,
+        account_status="deactivated",
+    )
+    stale_manager.set_password("StaleManager@2026!")
+    session.add(stale_manager)
+    session.flush()
+    session.add(DepartmentAssignmentHistory(
+        user_id=stale_manager.id,
+        department_id=department.id,
+        department_name=department.name,
+        organizational_role="team_leader",
+        started_at=datetime(2020, 1, 1),
+        ended_at=datetime.utcnow(),
+    ))
+
+    employee = User(
+        employee_id="EMP-LEAVE-FALLBACK",
+        full_name="Fallback Field Agent",
+        email="leave.fallback.agent@example.test",
+        phone_number="+254700000290",
+        role="employee",
+        department=department.name,
+        department_id=department.id,
+        manager_id=stale_manager.id,
+        is_active=True,
+        account_status="approved",
+    )
+    employee.set_password("Employee@2026!")
+    session.add(employee)
+    session.flush()
+    session.add(DepartmentAssignmentHistory(
+        user_id=employee.id,
+        department_id=department.id,
+        department_name=department.name,
+        organizational_role="field_agent",
+        started_at=datetime(2020, 1, 1),
+    ))
+    session.commit()
+
+    chain = _leave_reporting_chain(employee)
+
+    assert chain is not None
+    assert chain["department_manager"].id == department_manager.id
+    assert chain["general_manager"].id == general_manager.id
+
+
 def test_leave_submission_requires_a_valid_reporting_chain(client, rbac_tokens):
     response = _submit(client, rbac_tokens["debt_collection"])
 
@@ -290,6 +607,31 @@ def test_custom_department_employee_can_apply_for_leave_without_operational_role
         department_id=None,
         department_name="All",
         organizational_role="general_manager",
+        started_at=datetime(2020, 1, 1),
+    ))
+
+    department_manager = User(
+        employee_id="DM-LEAVE-CUSTOM",
+        full_name="Accounts Leave Department Manager",
+        email="accounts.leave.dm@example.test",
+        phone_number="+254700000283",
+        role="manager",
+        department=department.name,
+        department_id=department.id,
+        manager_id=general_manager.id,
+        hire_date=date(2020, 1, 1),
+        is_active=True,
+        account_status="approved",
+    )
+    department_manager.set_password("DepartmentManager@2026!")
+    session.add(department_manager)
+    session.flush()
+    session.add(DepartmentAssignmentHistory(
+        user_id=department_manager.id,
+        department_id=department.id,
+        department_name=department.name,
+        organizational_role="department_manager",
+        started_at=datetime(2020, 1, 1),
     ))
 
     employee = User(
@@ -300,7 +642,7 @@ def test_custom_department_employee_can_apply_for_leave_without_operational_role
         role="employee",
         department=department.name,
         department_id=department.id,
-        manager_id=general_manager.id,
+        manager_id=department_manager.id,
         hire_date=date(2020, 1, 1),
         is_active=True,
         account_status="approved",
@@ -313,11 +655,11 @@ def test_custom_department_employee_can_apply_for_leave_without_operational_role
         department_id=department.id,
         department_name=department.name,
         organizational_role="field_agent",
+        started_at=datetime(2020, 1, 1),
     ))
     session.commit()
     chain = _leave_reporting_chain(employee)
     employee_assignment = get_active_assignment(employee.id)
-    manager_assignment = get_active_assignment(general_manager.id)
     assert chain is not None, {
         "employee_department": employee.department_id,
         "employee_manager": employee.manager_id,
@@ -326,32 +668,35 @@ def test_custom_department_employee_can_apply_for_leave_without_operational_role
             employee_assignment.department_id,
             employee_assignment.started_at,
         ) if employee_assignment else None,
-        "manager_assignment": (
-            manager_assignment.organizational_role,
-            manager_assignment.department_id,
-            manager_assignment.started_at,
-        ) if manager_assignment else None,
+        "department_manager": chain.get("department_manager").id
+        if chain and chain.get("department_manager") else None,
+        "general_manager": chain.get("general_manager").id
+        if chain and chain.get("general_manager") else None,
         "manager_active": general_manager.is_currently_active(),
         "manager_status": general_manager.account_status,
     }
     token = create_access_token(identity=str(employee.id))
     start_date = date.today() + timedelta(days=30)
+    while start_date.weekday() > 2:
+        start_date += timedelta(days=1)
 
-    response = client.post(
-        "/api/leave/requests",
-        headers=_headers(token),
-        json={
-            "leave_type_id": 1,
-            "start_date": start_date.isoformat(),
-            "end_date": (start_date + timedelta(days=1)).isoformat(),
-            "reason": "Annual rest",
-            "contact_phone": employee.phone_number,
-            "contact_email": employee.email,
-        },
-    )
+    with patch("app.api.leave.send_sms", return_value=(True, None)):
+        response = client.post(
+            "/api/leave/requests",
+            headers=_headers(token),
+            json={
+                "leave_type_id": 1,
+                "start_date": start_date.isoformat(),
+                "end_date": (start_date + timedelta(days=1)).isoformat(),
+                "reason": "Annual rest",
+                "contact_phone": employee.phone_number,
+                "contact_email": employee.email,
+            },
+        )
 
     assert response.status_code == 201, response.get_json()
-    assert response.get_json()["data"]["workflow_state"] == "general_manager_pending"
+    assert response.get_json()["data"]["workflow_state"] == "PENDING_DEPT_MANAGER"
+    assert response.get_json()["data"]["department_manager_id"] == department_manager.id
     assert chain["general_manager"].id == general_manager.id
 
 
@@ -407,7 +752,7 @@ def test_approve_moves_balance(client, admin_token, rbac_tokens):
         headers=_headers(rbac_tokens["general_manager"]),
         json={"decision_comment": "Attempted to skip the approval chain"},
     )
-    early_hr_verification = client.post(
+    early_manager_verification = client.post(
         f"/api/leave/requests/{request_id}/verify-complete",
         headers=_headers(admin_token),
     )
@@ -416,7 +761,7 @@ def test_approve_moves_balance(client, admin_token, rbac_tokens):
         headers=_headers(rbac_tokens["department_manager"]),
     )
     assert bypass_attempt.status_code == 403
-    assert early_hr_verification.status_code == 409
+    assert early_manager_verification.status_code == 409
     assert all(
         item["id"] != request_id
         for item in department_manager_queue.get_json()["data"]
@@ -442,7 +787,7 @@ def test_approve_moves_balance(client, admin_token, rbac_tokens):
         json={"decision_comment": "Approved for business coverage"},
     )
     assert general_manager_approval.status_code == 200
-    assert general_manager_approval.get_json()["data"]["workflow_state"] == "hr_verification"
+    assert general_manager_approval.get_json()["data"]["workflow_state"] == "manager_verification"
     assert [
         step["stage_role"]
         for step in general_manager_approval.get_json()["data"]["approval_steps"]

@@ -1,7 +1,10 @@
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+import hashlib
+import hmac
 import os
 import re
+import secrets
 from uuid import uuid4
 
 from flask import Blueprint, current_app, jsonify, make_response, render_template, request, send_file
@@ -25,6 +28,7 @@ from app.models import (
     HandoverReport,
     HandoverRisk,
     HandoverTask,
+    HandoverAcceptance,
     LeaveBalance,
     LeaveApprovalStep,
     LeavePolicy,
@@ -33,13 +37,14 @@ from app.models import (
     Notification,
     User,
 )
+from app.services.sms import format_onfon_phone, send_sms
 from app.utils.handover_validation import validate_handover_submission
 from app.utils.organization import (
     get_active_assignment,
     is_group_leader_substitute,
 )
 from app.utils.rbac import is_super_admin, normalize_role
-from app.utils.workflow import handover_gate, transition
+from app.utils.workflow import handover_gate, leave_workflow_settings, transition
 
 
 leave_bp = Blueprint("leave", __name__, url_prefix="/api/leave")
@@ -74,6 +79,21 @@ def handover_users():
     if not user:
         return _error("User not found or inactive", 404)
 
+    start_date_value = request.args.get("start_date")
+    end_date_value = request.args.get("end_date")
+    if bool(start_date_value) != bool(end_date_value):
+        return _error("start_date and end_date must be provided together", 422)
+    if start_date_value and end_date_value:
+        try:
+            start_date = _parse_date(start_date_value, "start_date")
+            end_date = _parse_date(end_date_value, "end_date")
+        except ValueError as error:
+            return _error(str(error), 422)
+        if end_date < start_date:
+            return _error("end_date must be on or after start_date", 422)
+    else:
+        start_date = end_date = date.today()
+
     peers = User.query.filter(
         User.id != user.id,
         User.is_active.is_(True),
@@ -84,7 +104,24 @@ def handover_users():
     if not is_super_admin(user):
         peers = peers.filter(User.is_superuser.is_(False), User.role != "SUPER_ADMIN")
     peers = peers.order_by(User.full_name.asc()).all()
-    return jsonify({"data": [{"id": peer.id, "name": peer.full_name} for peer in peers]})
+    unavailable_ids = {
+        row[0]
+        for row in db.session.query(LeaveRequest.user_id)
+        .filter(
+            LeaveRequest.status == "approved",
+            LeaveRequest.start_date <= end_date,
+            LeaveRequest.end_date >= start_date,
+        )
+        .distinct()
+        .all()
+    }
+    return jsonify({
+        "data": [
+            {"id": peer.id, "name": peer.full_name}
+            for peer in peers
+            if peer.id not in unavailable_ids
+        ]
+    })
 
 
 def _leave_reporting_chain(employee):
@@ -108,6 +145,46 @@ def _leave_reporting_chain(employee):
         ):
             return None
         return manager
+
+    def department_fallback_chain(department_id):
+        if department_id is None:
+            return None
+        department_manager_assignment = (
+            DepartmentAssignmentHistory.query
+            .filter_by(
+                department_id=department_id,
+                organizational_role="department_manager",
+                ended_at=None,
+            )
+            .filter(DepartmentAssignmentHistory.user_id != employee.id)
+            .order_by(
+                DepartmentAssignmentHistory.started_at.desc(),
+                DepartmentAssignmentHistory.id.desc(),
+            )
+            .first()
+        )
+        department_manager = active_assignment(
+            department_manager_assignment.user_id,
+            "department_manager",
+            department_id,
+        ) if department_manager_assignment else None
+        general_manager = active_assignment(
+            department_manager.manager_id,
+            "general_manager",
+            None,
+        ) if department_manager else None
+        if (
+            not department_manager
+            or not general_manager
+            or department_manager.id == general_manager.id
+            or department_manager.manager_id != general_manager.id
+            or general_manager.manager_id is not None
+        ):
+            return None
+        return {
+            "department_manager": department_manager,
+            "general_manager": general_manager,
+        }
 
     def active_department_role(role):
         if department_id is None:
@@ -155,6 +232,28 @@ def _leave_reporting_chain(employee):
         if manager and manager_assignment and manager_assignment.organizational_role == "general_manager":
             chain["general_manager"] = manager
             return chain
+        if manager_assignment and manager_assignment.organizational_role == "department_manager":
+            department_manager = active_assignment(
+                employee.manager_id,
+                "department_manager",
+                department_id,
+            )
+            general_manager = active_assignment(
+                department_manager.manager_id,
+                "general_manager",
+                None,
+            ) if department_manager else None
+            if (
+                not department_manager
+                or not general_manager
+                or department_manager.id == general_manager.id
+                or general_manager.manager_id is not None
+            ):
+                return None
+            return {
+                "department_manager": department_manager,
+                "general_manager": general_manager,
+            }
         team_leader = active_assignment(employee.manager_id, "team_leader", department_id)
         if team_leader:
             chain["team_leader"] = team_leader
@@ -180,6 +279,10 @@ def _leave_reporting_chain(employee):
                 else:
                     return None
             else:
+                fallback = department_fallback_chain(department_id)
+                if fallback:
+                    chain.update(fallback)
+                    return chain
                 return None
         if "team_leader" in chain:
             manager_of_leader = db.session.get(User, next_manager_id) if next_manager_id else None
@@ -199,6 +302,10 @@ def _leave_reporting_chain(employee):
         if "general_manager" not in chain:
             general_manager = active_assignment(next_manager_id, "general_manager", None)
             if not general_manager or general_manager.manager_id is not None:
+                fallback = department_fallback_chain(department_id)
+                if fallback:
+                    chain.update(fallback)
+                    return chain
                 return None
             chain["general_manager"] = general_manager
             return chain
@@ -238,6 +345,21 @@ def _leave_reporting_chain(employee):
 
 
 def _leave_approval_actor_matches(item, actor, stage_role):
+    if item.workflow_state == "PENDING_DEPT_MANAGER":
+        assignment = get_active_assignment(actor.id)
+        return bool(
+            item.department_manager_id == actor.id
+            and assignment
+            and assignment.organizational_role == "department_manager"
+            and assignment.department_id == item.user.department_id
+        )
+    if item.workflow_state == "PENDING_GENERAL_MANAGER":
+        assignment = get_active_assignment(actor.id)
+        return bool(
+            item.general_manager_id == actor.id
+            and assignment
+            and assignment.organizational_role == "general_manager"
+        )
     chain = _leave_reporting_chain(item.user)
     return bool(
         chain
@@ -250,18 +372,244 @@ _LEAVE_STAGE_BY_STATE = {
     "team_leader_pending": "team_leader",
     "department_manager_pending": "department_manager",
     "general_manager_pending": "general_manager",
+    "PENDING_DEPT_MANAGER": "department_manager",
+    "PENDING_GENERAL_MANAGER": "general_manager",
 }
 
 
 def _initial_leave_workflow_state(chain):
-    for stage, state in (
-        ("team_leader", "team_leader_pending"),
-        ("department_manager", "department_manager_pending"),
-        ("general_manager", "general_manager_pending"),
+    if "department_manager" in chain:
+        return "department_manager_pending"
+    return "department_manager_pending"
+
+
+def _resolve_leave_approvers(employee, reporting_chain):
+    department_manager = reporting_chain.get("department_manager")
+    general_manager = reporting_chain.get("general_manager")
+    if department_manager is None and employee.department_id is not None:
+        assignments = DepartmentAssignmentHistory.query.filter_by(
+            department_id=employee.department_id,
+            organizational_role="department_manager",
+            ended_at=None,
+        ).order_by(DepartmentAssignmentHistory.started_at.desc()).all()
+        department_manager = next(
+            (
+                assignment.user
+                for assignment in assignments
+                if assignment.user_id != employee.id
+                and assignment.user
+                and assignment.user.is_currently_active()
+                and assignment.user.account_status == "approved"
+            ),
+            None,
+        )
+    if general_manager is None:
+        assignments = DepartmentAssignmentHistory.query.filter_by(
+            organizational_role="general_manager",
+            ended_at=None,
+        ).order_by(DepartmentAssignmentHistory.started_at.desc()).all()
+        general_manager = next(
+            (
+                assignment.user
+                for assignment in assignments
+                if assignment.user_id != employee.id
+                and assignment.user
+                and assignment.user.is_currently_active()
+                and assignment.user.account_status == "approved"
+            ),
+            None,
+        )
+    if (
+        not department_manager
+        or not general_manager
+        or department_manager.id == employee.id
+        or general_manager.id == employee.id
+        or department_manager.id == general_manager.id
     ):
-        if stage in chain:
-            return state
-    return "hr_verification"
+        return None
+    department_assignment = get_active_assignment(department_manager.id)
+    general_assignment = get_active_assignment(general_manager.id)
+    now = datetime.utcnow()
+    if (
+        not department_assignment
+        or department_assignment.organizational_role != "department_manager"
+        or department_assignment.department_id != employee.department_id
+        or department_assignment.started_at > now
+        or department_manager.department_id != employee.department_id
+        or department_manager.manager_id != general_manager.id
+        or not general_assignment
+        or general_assignment.organizational_role != "general_manager"
+        or general_assignment.started_at > now
+        or general_manager.manager_id is not None
+    ):
+        return None
+    return department_manager, general_manager
+
+
+_SMS_ACTION_TOKEN_FIELDS = {
+    "handover": "handover_sms_action_token_hash",
+    "department_manager": "department_manager_sms_action_token_hash",
+    "general_manager": "general_manager_sms_action_token_hash",
+}
+
+
+def _token_digest(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _issue_sms_action_token(leave_request, stage_role):
+    token = secrets.token_urlsafe(8)
+    setattr(
+        leave_request,
+        _SMS_ACTION_TOKEN_FIELDS[stage_role],
+        _token_digest(token),
+    )
+    return token
+
+
+def _sms_action_token_matches(leave_request, stage_role, token):
+    token_hash = getattr(
+        leave_request,
+        _SMS_ACTION_TOKEN_FIELDS[stage_role],
+    )
+    if not token_hash:
+        return token is None
+    return bool(token) and hmac.compare_digest(token_hash, _token_digest(token))
+
+
+def _invalidate_sms_action_token(leave_request, stage_role):
+    setattr(
+        leave_request,
+        _SMS_ACTION_TOKEN_FIELDS[stage_role],
+        None,
+    )
+
+
+def _send_and_record_sms(leave_request, recipient, message, sent_at_field):
+    sent, detail = send_sms(recipient, message)
+    if not sent:
+        current_app.logger.error(
+            "Leave SMS delivery failed (request_id=%s, field=%s): %s",
+            leave_request.id,
+            sent_at_field,
+            detail,
+        )
+        return False, "The SMS provider did not accept the message"
+    setattr(leave_request, sent_at_field, datetime.utcnow())
+    try:
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception(
+            "SMS was dispatched but delivery could not be recorded "
+            "(request_id=%s, field=%s)",
+            leave_request.id,
+            sent_at_field,
+        )
+        return False, "SMS was dispatched but its delivery record could not be saved"
+    return True, None
+
+
+def _send_actor_confirmation(user, message):
+    phone = user.phone_number or user.contact_phone
+    if not phone:
+        current_app.logger.error(
+            "Cannot send leave action confirmation: actor has no phone number "
+            "(user_id=%s)",
+            user.id,
+        )
+        return False
+    sent, detail = send_sms(phone, message)
+    if not sent:
+        current_app.logger.error(
+            "Leave action confirmation SMS failed (user_id=%s): %s",
+            user.id,
+            detail,
+        )
+    return sent
+
+
+def _handover_sms_message(leave_request, action_token):
+    return (
+        f"{leave_request.user.full_name} requests handover for "
+        f"{leave_request.leave_type.name} leave from "
+        f"{leave_request.start_date.isoformat()} to "
+        f"{leave_request.end_date.isoformat()} "
+        f"({leave_request.days_requested} working day(s)). "
+        f"Reply ACCEPT {leave_request.id} {action_token} or "
+        f"REJECT {leave_request.id} {action_token}."
+    )
+
+
+def _approval_sms_message(leave_request, stage_role, action_token):
+    manager_role = stage_role.replace("_", " ")
+    return (
+        f"Leave request #{leave_request.id} for {leave_request.user.full_name}: "
+        f"{leave_request.leave_type.name}, "
+        f"{leave_request.start_date.isoformat()} to "
+        f"{leave_request.end_date.isoformat()} "
+        f"({leave_request.days_requested} working day(s)). "
+        f"You are the {manager_role}. "
+        f"Reply APPROVE {leave_request.id} {action_token} or "
+        f"REJECT {leave_request.id} {action_token}."
+    )
+
+
+def _send_approval_stage_sms(leave_request, stage_role):
+    manager_id_field = f"{stage_role}_id"
+    sent_at_field = f"{stage_role}_sms_sent_at"
+    if getattr(leave_request, sent_at_field):
+        return True, None
+    manager = db.session.get(User, getattr(leave_request, manager_id_field))
+    phone = (
+        (manager.phone_number or manager.contact_phone)
+        if manager
+        else None
+    )
+    if not phone:
+        current_app.logger.error(
+            "Cannot send leave approval SMS: assigned manager has no phone number "
+            "(request_id=%s, stage=%s)",
+            leave_request.id,
+            stage_role,
+        )
+        return False, "Assigned manager has no phone number for SMS delivery"
+    action_token = _issue_sms_action_token(leave_request, stage_role)
+    return _send_and_record_sms(
+        leave_request,
+        phone,
+        _approval_sms_message(leave_request, stage_role, action_token),
+        sent_at_field,
+    )
+
+
+def _final_sms_message(leave_request):
+    if leave_request.workflow_state == "APPROVED" or leave_request.status == "approved":
+        outcome = "approved"
+    else:
+        outcome = "rejected"
+    message = f"Your leave request #{leave_request.id} has been {outcome}."
+    if leave_request.decision_comment:
+        message += f" Reason: {leave_request.decision_comment[:180]}"
+    return message
+
+
+def _send_final_sms(leave_request):
+    if leave_request.final_sms_sent_at:
+        return True, None
+    phone = leave_request.user.phone_number or leave_request.user.contact_phone
+    if not phone:
+        current_app.logger.error(
+            "Cannot send final leave SMS: applicant has no phone number (request_id=%s)",
+            leave_request.id,
+        )
+        return False, "Applicant has no phone number for SMS delivery"
+    return _send_and_record_sms(
+        leave_request,
+        phone,
+        _final_sms_message(leave_request),
+        "final_sms_sent_at",
+    )
 
 
 def _decimal(value):
@@ -359,13 +707,13 @@ def _can_manage_leave_settings(user):
         and user.is_active
         and getattr(user, "account_status", None) == "approved"
         and (
-            role in {"HR_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}
+            role in {"SYSTEM_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}
             or getattr(user, "is_superuser", False) is True
         )
     )
 
 
-def _hr_leave_summary(leave_request):
+def _leave_summary(leave_request):
     summary = []
     for code in ("ANNUAL", "SICK"):
         leave_type = LeaveType.query.filter_by(code=code).first()
@@ -386,12 +734,17 @@ def _hr_leave_summary(leave_request):
     return summary
 
 
-def _request_dict(leave_request, include_names=False, include_hr_details=False):
+def _request_dict(leave_request, include_names=False, include_leave_details=False):
     requester = leave_request.user
     department_record = getattr(requester, "department_record", None)
     stage_role = _LEAVE_STAGE_BY_STATE.get(leave_request.workflow_state)
-    reporting_chain = _leave_reporting_chain(requester) if stage_role else {}
-    pending_approver = reporting_chain.get(stage_role) if reporting_chain else None
+    if leave_request.workflow_state == "PENDING_DEPT_MANAGER":
+        pending_approver = db.session.get(User, leave_request.department_manager_id)
+    elif leave_request.workflow_state == "PENDING_GENERAL_MANAGER":
+        pending_approver = db.session.get(User, leave_request.general_manager_id)
+    else:
+        reporting_chain = _leave_reporting_chain(requester) if stage_role else {}
+        pending_approver = reporting_chain.get(stage_role) if reporting_chain else None
     data = {
         "id": leave_request.id,
         "user_id": leave_request.user_id,
@@ -416,6 +769,9 @@ def _request_dict(leave_request, include_names=False, include_hr_details=False):
         "country": leave_request.country,
         "postal_code": leave_request.postal_code,
         "handover_user_id": leave_request.handover_user_id,
+        "handover_person_id": leave_request.handover_user_id,
+        "handover_status": leave_request.handover_status,
+        "handover_sms_sent_at": leave_request.handover_sms_sent_at.isoformat() if leave_request.handover_sms_sent_at else None,
         "handover_name": leave_request.handover_name,
         "handover_statement": leave_request.handover_statement,
         "handover_agreed_at": leave_request.handover_agreed_at.isoformat() if leave_request.handover_agreed_at else None,
@@ -424,6 +780,10 @@ def _request_dict(leave_request, include_names=False, include_hr_details=False):
         "handover_report": leave_request.handover_report,
         "status": leave_request.status,
         "workflow_state": leave_request.workflow_state,
+        "approval_stage": leave_request.approval_stage,
+        "department_manager_id": leave_request.department_manager_id,
+        "general_manager_id": leave_request.general_manager_id,
+        "final_sms_sent_at": leave_request.final_sms_sent_at.isoformat() if leave_request.final_sms_sent_at else None,
         "pending_approver_id": pending_approver.id if pending_approver else None,
         "pending_approver_name": pending_approver.full_name if pending_approver else None,
         "approval_steps": [
@@ -434,6 +794,7 @@ def _request_dict(leave_request, include_names=False, include_hr_details=False):
                 "decision": step.decision,
                 "decision_comment": step.decision_comment,
                 "signature": step.signature,
+                "channel": step.channel,
                 "decided_at": step.decided_at.isoformat() if step.decided_at else None,
             }
             for step in LeaveApprovalStep.query
@@ -451,9 +812,9 @@ def _request_dict(leave_request, include_names=False, include_hr_details=False):
         "supervisor_signature": leave_request.supervisor_signature,
         "supervisor_decision": leave_request.supervisor_decision,
         "supervisor_decision_date": leave_request.supervisor_decision_date.isoformat() if leave_request.supervisor_decision_date else None,
-        "hr_manager": leave_request.hr_manager,
-        "hr_verification_date": leave_request.hr_verification_date.isoformat() if leave_request.hr_verification_date else None,
-        "hr_verification_status": leave_request.hr_verification_status,
+        "verification_manager": leave_request.verification_manager,
+        "manager_verification_date": leave_request.manager_verification_date.isoformat() if leave_request.manager_verification_date else None,
+        "manager_verification_status": leave_request.manager_verification_status,
         "approver_id": leave_request.approver_id,
         "decision_comment": leave_request.decision_comment,
         "applied_at": leave_request.applied_at.isoformat() if leave_request.applied_at else None,
@@ -462,17 +823,18 @@ def _request_dict(leave_request, include_names=False, include_hr_details=False):
     if include_names:
         data["requester_name"] = requester.full_name
         data["type_name"] = leave_request.leave_type.name
-    if include_hr_details:
-        data["hr_leave_summary"] = _hr_leave_summary(leave_request)
+    if include_leave_details:
+        data["leave_summary"] = _leave_summary(leave_request)
     return data
 
 
-def _audit(actor_id, action, request_id, metadata=None):
+def _audit(actor_id, action, request_id, metadata=None, channel="SYSTEM"):
     return AuditLog(
         actor_id=actor_id,
         action=action,
         entity="LeaveRequest",
         entity_id=str(request_id),
+        channel=channel,
         event_metadata=metadata or {},
     )
 
@@ -487,7 +849,12 @@ def _balance_for(user_id, leave_type_id, year):
 
 def _can_manage(user, leave_request):
     role = normalize_role(getattr(user, "role", None))
-    if role in {"HR_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}:
+    if role in {"SYSTEM_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}:
+        return True
+    if user.id in {
+        leave_request.department_manager_id,
+        leave_request.general_manager_id,
+    }:
         return True
     chain = _leave_reporting_chain(leave_request.user)
     return bool(chain and any(manager.id == user.id for manager in chain.values()))
@@ -526,7 +893,11 @@ def _is_handover_report_missing(leave_request):
 
 def _notify_approvers(user, leave_request):
     chain = _leave_reporting_chain(user)
-    if chain is None:
+    if leave_request.workflow_state == "PENDING_HANDOVER":
+        recipient_ids = []
+    elif leave_request.department_manager_id:
+        recipient_ids = [leave_request.department_manager_id]
+    elif chain is None:
         recipient_ids = []
     elif chain:
         first_stage = next(iter(chain))
@@ -535,7 +906,7 @@ def _notify_approvers(user, leave_request):
         recipient_ids = [
             admin.id
             for admin in User.query.filter(
-                db.func.upper(User.role).in_(("HR_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN")),
+                db.func.upper(User.role).in_(("SYSTEM_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN")),
                 User.is_active.is_(True),
                 User.account_status == "approved",
             ).all()
@@ -560,7 +931,10 @@ def _notify_approvers(user, leave_request):
         db.session.add(Notification(
             user_id=leave_request.handover_user_id,
             title="Handover request",
-            body=f"{user.full_name} asked you to handle work during their leave.",
+            body=(
+                f"{user.full_name} asked you to handle work during their leave. "
+                "Accept or reject in the Handover section or reply by SMS."
+            ),
             is_read=False,
         ))
 
@@ -680,7 +1054,7 @@ def _can_read_handover(user, leave_request):
     return (
         leave_request.user_id == user.id
         or leave_request.handover_user_id == user.id
-        or user.role in ("manager", "hr_admin")
+        or user.role in ("manager", "SYSTEM_ADMIN")
     )
 
 
@@ -915,6 +1289,70 @@ def update_admin_leave_policy(leave_type_id):
     })
 
 
+def _leave_report_role(user):
+    if not user or not user.is_currently_active() or user.account_status != "approved":
+        return None, None
+    role = normalize_role(getattr(user, "role", None))
+    if role == "SYSTEM_ADMIN" or is_super_admin(user):
+        return "system_admin", None
+    assignment = get_active_assignment(user.id)
+    if assignment and assignment.organizational_role in {
+        "department_manager",
+        "general_manager",
+    }:
+        return assignment.organizational_role, assignment
+    return None, assignment
+
+
+def _can_view_leave_report_request(actor, leave_request):
+    role, _ = _leave_report_role(actor)
+    if role == "system_admin":
+        return True
+    if role not in {"department_manager", "general_manager"}:
+        return False
+    return _can_manage(actor, leave_request)
+
+
+def _leave_history_dict(leave_request):
+    balance = _balance_for(
+        leave_request.user_id,
+        leave_request.leave_type_id,
+        leave_request.start_date.year,
+    )
+    if balance is None and leave_request.start_date.year != date.today().year:
+        balance = _balance_for(
+            leave_request.user_id,
+            leave_request.leave_type_id,
+            date.today().year,
+        )
+    request_data = _request_dict(leave_request, include_names=True)
+    remaining_days = _balance_dict(balance)["remaining_days"] if balance else None
+    return {
+        "id": request_data["id"],
+        "user_id": request_data["user_id"],
+        "requester_name": request_data["requester_name"],
+        "department_name": request_data["department_name"],
+        "leave_type_id": request_data["leave_type_id"],
+        "type_name": request_data["type_name"],
+        "start_date": request_data["start_date"],
+        "end_date": request_data["end_date"],
+        "days_requested": request_data["days_requested"],
+        "reason": request_data["reason"],
+        "status": request_data["status"],
+        "workflow_state": request_data["workflow_state"],
+        "applied_at": request_data["applied_at"],
+        "decided_at": request_data["decided_at"],
+        "remaining_leave_days": remaining_days,
+        "approval_steps": request_data["approval_steps"],
+        "decision_comment": request_data["decision_comment"],
+        "supervisor_name": request_data["supervisor_name"],
+        "supervisor_decision": request_data["supervisor_decision"],
+        "verification_manager": request_data["verification_manager"],
+        "manager_verification_status": request_data["manager_verification_status"],
+        "archived_at": leave_request.archived_at.isoformat() if leave_request.archived_at else None,
+    }
+
+
 @leave_bp.get("/admin/requests")
 @jwt_required()
 def get_admin_leave_requests():
@@ -983,6 +1421,220 @@ def get_admin_leave_requests():
         },
         "message": "Employee leave history retrieved",
     })
+
+
+@leave_bp.get("/reports/requests")
+@jwt_required()
+def get_leave_history_report():
+    actor = _current_user()
+    report_role, assignment = _leave_report_role(actor)
+    if report_role not in {"system_admin", "department_manager", "general_manager"}:
+        return _error("Department Manager, General Manager, or System Administrator access is required", 403)
+
+    try:
+        page_number = max(1, int(request.args.get("page", 1)))
+        page_size = min(100, max(1, int(request.args.get("per_page", 50))))
+    except (TypeError, ValueError):
+        return _error("page and per_page must be integers", 422)
+
+    query = LeaveRequest.query.join(User, LeaveRequest.user_id == User.id)
+    if report_role == "department_manager":
+        query = query.filter(
+            (LeaveRequest.department_manager_id == actor.id)
+            | (User.department_id == assignment.department_id)
+        )
+    elif report_role == "general_manager":
+        department_manager_assignments = (
+            DepartmentAssignmentHistory.query
+            .join(User, DepartmentAssignmentHistory.user_id == User.id)
+            .filter(
+                DepartmentAssignmentHistory.organizational_role == "department_manager",
+                DepartmentAssignmentHistory.ended_at.is_(None),
+                User.manager_id == actor.id,
+            )
+            .all()
+        )
+        department_manager_ids = [item.user_id for item in department_manager_assignments]
+        department_ids = [
+            item.department_id
+            for item in department_manager_assignments
+            if item.department_id is not None
+        ]
+        report_scope = [
+            LeaveRequest.general_manager_id == actor.id,
+            User.manager_id == actor.id,
+        ]
+        if department_manager_ids:
+            report_scope.append(LeaveRequest.department_manager_id.in_(department_manager_ids))
+        if department_ids:
+            report_scope.append(User.department_id.in_(department_ids))
+        query = query.filter(db.or_(*report_scope))
+    archived_value = request.args.get("archived", "false").strip().lower()
+    if archived_value not in {"true", "false"}:
+        return _error("archived must be true or false", 422)
+    query = query.filter(
+        LeaveRequest.archived_at.isnot(None)
+        if archived_value == "true"
+        else LeaveRequest.archived_at.is_(None)
+    )
+
+    employee_search = (request.args.get("employee") or "").strip()
+    if employee_search:
+        pattern = f"%{employee_search}%"
+        query = query.filter(
+            User.full_name.ilike(pattern)
+            | User.employee_id.ilike(pattern)
+        )
+    leave_type_id = request.args.get("leave_type_id", type=int)
+    if leave_type_id:
+        query = query.filter(LeaveRequest.leave_type_id == leave_type_id)
+    status = (request.args.get("status") or "").strip().lower()
+    if status:
+        query = query.filter(
+            (db.func.lower(LeaveRequest.status) == status)
+            | (db.func.lower(LeaveRequest.workflow_state) == status)
+        )
+    start_value = request.args.get("from")
+    end_value = request.args.get("to")
+    try:
+        from_date = _parse_date(start_value, "from") if start_value else None
+        to_date = _parse_date(end_value, "to") if end_value else None
+    except ValueError as error:
+        return _error(str(error), 422)
+    if from_date and to_date and to_date < from_date:
+        return _error("to must be on or after from", 422)
+    if from_date:
+        query = query.filter(LeaveRequest.end_date >= from_date)
+    if to_date:
+        query = query.filter(LeaveRequest.start_date <= to_date)
+
+    query = query.order_by(LeaveRequest.applied_at.desc())
+    if report_role == "system_admin":
+        total = query.count()
+        page_rows = query.offset((page_number - 1) * page_size).limit(page_size).all()
+    else:
+        rows = query.all()
+        rows = [
+            item for item in rows
+            if _can_view_leave_report_request(actor, item)
+        ]
+        total = len(rows)
+        page_rows = rows[(page_number - 1) * page_size:page_number * page_size]
+    return jsonify({
+        "data": [_leave_history_dict(item) for item in page_rows],
+        "pagination": {
+            "page": page_number,
+            "per_page": page_size,
+            "total": total,
+            "pages": (total + page_size - 1) // page_size,
+        },
+        "message": "Leave application history retrieved",
+    })
+
+
+def _can_manage_leave_report(actor, leave_request):
+    report_role, _ = _leave_report_role(actor)
+    if report_role == "system_admin":
+        return True
+    if report_role not in {"department_manager", "general_manager"}:
+        return False
+    return _can_manage(actor, leave_request)
+
+
+@leave_bp.patch("/admin/requests/<int:request_id>/archive")
+@jwt_required()
+def update_leave_request_archive(request_id):
+    actor = _current_user()
+    leave_request = db.session.get(LeaveRequest, request_id)
+    if not actor or not leave_request or not _can_manage_leave_report(actor, leave_request):
+        return _error("You are not authorized to update this leave record", 403)
+    payload = request.get_json(silent=True) or {}
+    archived = payload.get("archived")
+    if not isinstance(archived, bool):
+        return _error("archived must be true or false", 422)
+    leave_request.archived_at = datetime.utcnow() if archived else None
+    leave_request.archived_by = actor.id if archived else None
+    db.session.add(_audit(
+        actor.id,
+        "leave_request_archived" if archived else "leave_request_restored",
+        leave_request.id,
+    ))
+    try:
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception("Failed to update leave request archive status")
+        return _error("Unable to update the leave record", 500)
+    return jsonify({
+        "data": {"id": leave_request.id, "archived": archived},
+        "message": "Leave record archived" if archived else "Leave record restored",
+    })
+
+
+@leave_bp.delete("/admin/requests/<int:request_id>")
+@jwt_required()
+def permanently_delete_leave_request(request_id):
+    actor = _current_user()
+    report_role, _ = _leave_report_role(actor)
+    leave_request = db.session.get(LeaveRequest, request_id)
+    if (
+        not actor
+        or report_role not in {"system_admin", "general_manager"}
+        or not leave_request
+        or not _can_manage_leave_report(actor, leave_request)
+    ):
+        return _error("Only the General Manager or System Administrator may permanently delete this leave record", 403)
+    request_id_value = leave_request.id
+    report = HandoverReport.query.filter_by(leave_request_id=request_id_value).first()
+    attachment_paths = []
+    if report:
+        upload_dir = _handover_upload_dir(request_id_value)
+        for attachment in report.attachments:
+            attachment_name = os.path.basename(attachment.file_url or "")
+            if not attachment_name:
+                continue
+            file_path = os.path.abspath(os.path.join(upload_dir, attachment_name))
+            if (
+                file_path != upload_dir
+                and os.path.commonpath([file_path, upload_dir]) == upload_dir
+            ):
+                attachment_paths.append(file_path)
+    try:
+        HandoverAcceptance.query.filter_by(request_id=request_id_value).delete(
+            synchronize_session=False
+        )
+        LeaveApprovalStep.query.filter_by(leave_request_id=request_id_value).delete(
+            synchronize_session=False
+        )
+        if report:
+            db.session.delete(report)
+            db.session.flush()
+        db.session.delete(leave_request)
+        db.session.add(_audit(
+            actor.id,
+            "leave_request_permanently_deleted",
+            request_id_value,
+        ))
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception("Failed to permanently delete leave request")
+        return _error("Unable to permanently delete the leave record", 500)
+    for file_path in attachment_paths:
+        try:
+            os.remove(file_path)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            current_app.logger.exception(
+                "Leave request %s was deleted but a handover attachment could not be removed",
+                request_id_value,
+            )
+            return _error(
+                "Leave record deleted, but one or more handover attachments could not be removed",
+                500,
+            )
+    return jsonify({"data": {"id": request_id_value}, "message": "Leave record permanently deleted"})
 
 
 @leave_bp.get("/admin/balances")
@@ -1218,12 +1870,48 @@ def create_request():
             return _error(contact_error, 422)
         handover_user = None
         handover_name = (payload.get("handover_name") or "").strip()
-        if working_days > 2:
-            handover_user_id = payload.get("handover_user_id")
-            handover_user = db.session.get(User, handover_user_id) if handover_user_id else None
-            if not handover_user or handover_user.id == user.id or not handover_user.is_active:
-                return _error("A valid colleague must be assigned for absences longer than two days")
-            handover_name = handover_user.full_name
+        submitted_handover_user_id = payload.get("handover_user_id")
+        if submitted_handover_user_id:
+            handover_user = db.session.get(User, submitted_handover_user_id)
+            if (
+                not handover_user
+                or handover_user.id == user.id
+                or not handover_user.is_currently_active()
+                or handover_user.account_status != "approved"
+            ):
+                return _error("A valid active colleague must be assigned for handover")
+            if not (handover_user.phone_number or handover_user.contact_phone):
+                return _error("The handover person must have a phone number for SMS", 422)
+            handover_leave_conflict = LeaveRequest.query.filter(
+                LeaveRequest.user_id == handover_user.id,
+                LeaveRequest.status == "approved",
+                LeaveRequest.start_date <= end_date,
+                LeaveRequest.end_date >= start_date,
+            ).first()
+            if handover_leave_conflict:
+                return _error(
+                    "The selected handover person is on leave during the requested dates",
+                    409,
+                )
+        workflow_settings = leave_workflow_settings()
+        handover_required = (
+            workflow_settings["require_delegate_for_extended_leave"]
+            and working_days > workflow_settings["handover_threshold_days"]
+        )
+        if handover_required:
+            if not handover_user:
+                return _error(
+                    "A valid colleague must be assigned for absences longer than "
+                    f"{workflow_settings['handover_threshold_days']} working days"
+                )
+        handover_name = handover_user.full_name if handover_user else handover_name
+        leave_approvers = _resolve_leave_approvers(user, reporting_chain)
+        if not leave_approvers:
+            return _error(
+                "A distinct Department Manager and General Manager must be assigned before leave can be requested",
+                409,
+            )
+        department_manager, general_manager = leave_approvers
         balance = None
         if leave_type.code != "UNPAID":
             balance = _balance_for(user.id, leave_type.id, today.year)
@@ -1264,14 +1952,22 @@ def create_request():
             country=None,
             postal_code=None,
             handover_user_id=handover_user.id if handover_user else None,
+            handover_status="pending" if handover_user else "not_required",
             handover_name=handover_name or None,
             handover_report=(payload.get("handover_report") or "").strip() or None,
             status="pending",
             workflow_state=(
-                "handover_pending"
-                if working_days > 2
-                else _initial_leave_workflow_state(reporting_chain)
+                "PENDING_HANDOVER"
+                if handover_user
+                else "PENDING_DEPT_MANAGER"
             ),
+            approval_stage=(
+                "handover"
+                if handover_user
+                else "department_manager"
+            ),
+            department_manager_id=department_manager.id,
+            general_manager_id=general_manager.id,
             declaration_accepted=bool(payload.get("declaration", payload.get("declaration_accepted", False))),
             employee_signature=(payload.get("employee_signature") or "").strip() or None,
             declaration_date=_parse_date(payload.get("declaration_date"), "declaration_date") if payload.get("declaration_date") else None,
@@ -1281,7 +1977,10 @@ def create_request():
         db.session.add(leave_request)
         db.session.flush()
         report_payload = payload.get("handover_report_details")
-        report_required = working_days > 3 and leave_type.code.upper() not in {"SICK", "UNPAID"}
+        report_required = (
+            working_days > workflow_settings["handover_report_threshold_days"]
+            and leave_type.code.upper() not in {"SICK", "UNPAID"}
+        )
         if report_required:
             report_errors = validate_handover_submission(leave_request, report_payload)
             if report_errors:
@@ -1323,8 +2022,43 @@ def create_request():
                 "days_requested": working_days,
                 "workflow_state": leave_request.workflow_state,
             },
+            channel="PORTAL",
         ))
         db.session.commit()
+        if handover_user:
+            action_token = _issue_sms_action_token(leave_request, "handover")
+            sent, sms_error = _send_and_record_sms(
+                leave_request,
+                handover_user.phone_number or handover_user.contact_phone,
+                _handover_sms_message(leave_request, action_token),
+                "handover_sms_sent_at",
+            )
+            if not sent:
+                return jsonify({
+                    "data": _request_dict(leave_request),
+                    "error": {
+                        "code": "HANDOVER_SMS_FAILED",
+                        "message": (
+                            "The leave request was saved, but the handover SMS could not be sent. "
+                            f"{sms_error}"
+                        ),
+                    },
+                }), 502
+        else:
+            sent, sms_error = _send_approval_stage_sms(
+                leave_request, "department_manager"
+            )
+            if not sent:
+                return jsonify({
+                    "data": _request_dict(leave_request),
+                    "error": {
+                        "code": "APPROVAL_SMS_FAILED",
+                        "message": (
+                            "The leave request was saved, but the Department Manager "
+                            f"SMS could not be sent. {sms_error}"
+                        ),
+                    },
+                }), 502
         return jsonify({
             "data": _request_dict(leave_request),
             "message": "Leave request submitted",
@@ -1337,6 +2071,333 @@ def create_request():
         return _error("Unable to create leave request", 500)
 
 
+def _record_handover_decision(item, actor, action, channel, remarks=None):
+    if item.handover_user_id != actor.id:
+        return _error("Only the assigned colleague can decide this handover", 403)
+    if not actor.is_currently_active() or actor.account_status != "approved":
+        return _error("The assigned handover colleague is no longer active", 409)
+
+    action = action.lower()
+    if item.workflow_state != "PENDING_HANDOVER" or item.handover_status != "pending":
+        if (
+            action == "accept"
+            and item.handover_status == "accepted"
+            and item.workflow_state != "PENDING_HANDOVER"
+        ):
+            sent, sms_error = _send_approval_stage_sms(
+                item,
+                "department_manager",
+            ) if not item.department_manager_sms_sent_at else (True, None)
+            if channel == "SMS":
+                _send_actor_confirmation(
+                    actor,
+                    f"Your handover acceptance for leave request #{item.id} was recorded.",
+                )
+            if not sent:
+                return jsonify({
+                    "data": _request_dict(item),
+                    "error": {
+                        "code": "APPROVAL_SMS_FAILED",
+                        "message": sms_error,
+                        "processed": True,
+                    },
+                }), 503
+            return jsonify({
+                "data": _request_dict(item),
+                "message": "Handover acceptance was already processed",
+            })
+        if (
+            action == "reject"
+            and item.handover_status == "rejected"
+            and item.workflow_state == "HANDOVER_REJECTED"
+        ):
+            if channel == "SMS":
+                _send_actor_confirmation(
+                    actor,
+                    f"Your handover rejection for leave request #{item.id} was recorded.",
+                )
+            return jsonify({
+                "data": _request_dict(item),
+                "message": "Handover rejection was already processed",
+            })
+        return _error("This handover decision conflicts with the current request state", 409)
+    if action not in {"accept", "reject"}:
+        return _error("Handover decision must be accept or reject", 422)
+
+    now = datetime.utcnow()
+    item.handover_name = actor.full_name
+    item.handover_agreed_at = now if action == "accept" else None
+    item.handover_statement = (
+        remarks.strip() if action == "reject" and remarks and remarks.strip()
+        else f"Accepted by {channel}"
+        if action == "accept"
+        else f"DECLINED: Rejected by the assigned handover colleague via {channel}"
+    )
+    item.handover_signature = actor.full_name if channel == "PORTAL" else "SMS"
+    item.handover_signature_date = date.today()
+    item.supervisor_decision_date = None
+    _invalidate_sms_action_token(item, "handover")
+
+    if action == "accept":
+        item.handover_status = "accepted"
+        item.workflow_state = "PENDING_DEPT_MANAGER"
+        item.approval_stage = "department_manager"
+        item.status = "pending"
+        item.decided_at = None
+        db.session.add(Notification(
+            user_id=item.department_manager_id,
+            title="Leave request awaiting Department Manager approval",
+            body=f"Leave request #{item.id} passed its handover gate and is ready for your review.",
+            is_read=False,
+        ))
+        audit_action = "leave_handover_accepted"
+        notification_title = "Handover accepted"
+        notification_body = f"You accepted handover for leave request #{item.id}."
+    else:
+        item.handover_status = "rejected"
+        item.workflow_state = "HANDOVER_REJECTED"
+        item.approval_stage = "handover"
+        item.status = "pending"
+        item.decided_at = None
+        item.decision_comment = item.handover_statement.removeprefix("DECLINED: ").strip()
+        audit_action = "leave_handover_rejected"
+        notification_title = "Handover declined"
+        notification_body = (
+            f"The handover for leave request #{item.id} was declined. "
+            "Choose another colleague to continue the request."
+        )
+        db.session.add(Notification(
+            user_id=item.user_id,
+            title=notification_title,
+            body=notification_body,
+            is_read=False,
+        ))
+
+    db.session.add(_audit(
+        actor.id,
+        audit_action,
+        item.id,
+        {
+            "stage_role": "handover",
+            "action": action.upper() + "ED" if action == "accept" else "REJECTED",
+            "workflow_state": item.workflow_state,
+            "remarks": remarks,
+        },
+        channel=channel,
+    ))
+    try:
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception(
+            "Unable to record leave handover decision (request_id=%s)",
+            item.id,
+        )
+        return _error("Unable to record handover decision", 500)
+
+    if action == "accept":
+        sent, sms_error = _send_approval_stage_sms(item, "department_manager")
+        if channel == "SMS":
+            _send_actor_confirmation(
+                actor,
+                f"Your handover acceptance for leave request #{item.id} was recorded.",
+            )
+        if not sent:
+            return jsonify({
+                "data": _request_dict(item),
+                "error": {
+                    "code": "APPROVAL_SMS_FAILED",
+                    "message": sms_error,
+                    "processed": True,
+                },
+            }), 503
+        message = "Handover accepted; leave request forwarded to Department Manager"
+    else:
+        phone = item.user.phone_number or item.user.contact_phone
+        applicant_sms_sent = False
+        if phone:
+            applicant_sms_sent, sms_error = send_sms(
+                phone,
+                f"The handover for leave request #{item.id} was declined. "
+                "Please choose another colleague in My Leave to continue.",
+            )
+            if not applicant_sms_sent:
+                current_app.logger.error(
+                    "Handover rejection SMS failed (request_id=%s): %s",
+                    item.id,
+                    sms_error,
+                )
+        else:
+            current_app.logger.error(
+                "Cannot send handover rejection SMS: applicant has no phone "
+                "(request_id=%s)",
+                item.id,
+            )
+        if channel == "SMS":
+            _send_actor_confirmation(
+                actor,
+                f"Your handover rejection for leave request #{item.id} was recorded.",
+            )
+        if not applicant_sms_sent:
+            return jsonify({
+                "data": _request_dict(item),
+                "error": {
+                    "code": "HANDOVER_REJECTION_SMS_FAILED",
+                    "message": "Handover rejection was recorded, but applicant SMS could not be sent",
+                    "processed": True,
+                },
+            }), 503
+        message = "Handover rejected; the applicant can choose another colleague"
+
+    return jsonify({
+        "data": _request_dict(item),
+        "message": message,
+    })
+
+
+@leave_bp.post("/webhooks/sms")
+def leave_sms_webhook():
+    expected_token = current_app.config.get("LEAVE_SMS_WEBHOOK_TOKEN")
+    if not expected_token:
+        current_app.logger.error("LEAVE_SMS_WEBHOOK_TOKEN is not configured")
+        return _error("SMS webhook is not configured", 503)
+    supplied_token = request.headers.get("X-Webhook-Token", "")
+    if not hmac.compare_digest(str(expected_token), supplied_token):
+        return _error("Invalid SMS webhook token", 401)
+
+    json_payload = request.get_json(silent=True)
+    payload = json_payload if isinstance(json_payload, dict) else request.form.to_dict()
+    payload = {str(key).casefold(): value for key, value in payload.items()}
+    sender = (
+        payload.get("from")
+        or payload.get("sender")
+        or payload.get("phone")
+        or payload.get("phone_number")
+        or payload.get("msisdn")
+    )
+    message = payload.get("message") or payload.get("text") or payload.get("body")
+    if not isinstance(sender, str) or not isinstance(message, str):
+        return _error("SMS sender and message are required", 422)
+    match = re.fullmatch(
+        r"\s*(ACCEPT|APPROVE|REJECT)\s+([0-9]+)(?:\s+([A-Za-z0-9_-]+))?\s*",
+        message,
+        re.IGNORECASE,
+    )
+    if not match:
+        return _error(
+            "Reply must use ACCEPT/REJECT [Leave_ID] for handover or "
+            "APPROVE/REJECT [Leave_ID] for management",
+            422,
+        )
+
+    action = match.group(1).upper()
+    action_token = match.group(3)
+    if len(match.group(2)) > 10:
+        return _error("Leave_ID is invalid", 422)
+    request_id = int(match.group(2))
+    try:
+        item = LeaveRequest.query.filter_by(id=request_id).with_for_update().first()
+        if not item:
+            return _error("Leave request not found", 404)
+
+        stage_role = _LEAVE_STAGE_BY_STATE.get(item.workflow_state)
+        if (
+            stage_role in {"department_manager", "general_manager"}
+            and action in {"APPROVE", "REJECT"}
+        ):
+            manager_id = (
+                item.department_manager_id
+                if stage_role == "department_manager"
+                else item.general_manager_id
+            )
+            manager = db.session.get(User, manager_id)
+            if (
+                not manager
+                or not manager.is_currently_active()
+                or manager.account_status != "approved"
+                or not _leave_approval_actor_matches(item, manager, stage_role)
+            ):
+                return _error("Assigned manager is not eligible to decide this request", 409)
+            expected_sender = format_onfon_phone(
+                manager.phone_number or manager.contact_phone
+            )
+            if not expected_sender or format_onfon_phone(sender) != expected_sender:
+                return _error("SMS sender is not the assigned manager for this stage", 403)
+            if not _sms_action_token_matches(item, stage_role, action_token):
+                return _error("SMS action token is invalid or has expired", 403)
+            decision = "approve" if action == "APPROVE" else "reject"
+            comment = (
+                f"Rejected by the {stage_role.replace('_', ' ')} via SMS"
+                if decision == "reject"
+                else None
+            )
+            result = _strict_leave_decision(
+                item,
+                manager,
+                decision,
+                stage_role,
+                {"signature": "SMS"},
+                comment,
+                channel="SMS",
+            )
+            response, status = result if isinstance(result, tuple) else (result, 200)
+            response_body = response.get_json(silent=True) or {}
+            processed = bool(
+                (response_body.get("error") or {}).get("processed")
+            )
+            if status < 400 or processed:
+                _send_actor_confirmation(
+                    manager,
+                    f"Your {decision} decision for leave request #{item.id} was recorded.",
+                )
+            return result
+
+        if not item.handover_user_id:
+            return _error("No handover person is assigned to this request", 409)
+        expected_sender = format_onfon_phone(
+            item.handover_user.phone_number or item.handover_user.contact_phone
+        )
+        actual_sender = format_onfon_phone(sender)
+        if not expected_sender or actual_sender != expected_sender:
+            return _error("SMS sender is not the assigned handover person", 403)
+
+        if item.handover_status == "accepted" and action == "ACCEPT":
+            if not item.department_manager_sms_sent_at:
+                sent, sms_error = _send_approval_stage_sms(
+                    item, "department_manager"
+                )
+                if not sent:
+                    return jsonify({
+                        "error": {
+                            "code": "APPROVAL_SMS_FAILED",
+                            "message": sms_error,
+                            "processed": True,
+                        }
+                    }), 503
+            return jsonify({"message": "Handover acceptance was already processed"})
+        if item.handover_status == "rejected" and action == "REJECT":
+            return jsonify({
+                "message": "Handover rejection was already processed",
+                "workflow_state": item.workflow_state,
+            })
+        if action not in {"ACCEPT", "REJECT"}:
+            return _error("Handover replies must use ACCEPT or REJECT", 422)
+        if item.workflow_state != "PENDING_HANDOVER":
+            return _error("This handover reply conflicts with the current request state", 409)
+        if not _sms_action_token_matches(item, "handover", action_token):
+            return _error("SMS action token is invalid or has expired", 403)
+        return _record_handover_decision(
+            item,
+            item.handover_user,
+            "accept" if action == "ACCEPT" else "reject",
+            "SMS",
+        )
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception("Unable to process leave handover SMS")
+        return _error("Unable to process SMS reply", 500)
+
+
 @leave_bp.post("/requests/<int:request_id>/handover-ack")
 @jwt_required()
 def acknowledge_handover(request_id):
@@ -1344,6 +2405,8 @@ def acknowledge_handover(request_id):
     leave_request = db.session.get(LeaveRequest, request_id)
     if not user or not leave_request or leave_request.handover_user_id != user.id:
         return _error("Only the assigned colleague can acknowledge this handover", 403)
+    if leave_request.workflow_state == "PENDING_HANDOVER":
+        return _error("Accept or reject this handover by replying to the SMS", 409)
     payload = request.get_json(silent=True) or {}
     name = (payload.get("name") or user.full_name).strip()
     statement = (payload.get("statement") or "").strip()
@@ -1355,6 +2418,7 @@ def acknowledge_handover(request_id):
     leave_request.handover_name = name
     leave_request.handover_statement = expected
     leave_request.handover_agreed_at = datetime.utcnow()
+    leave_request.handover_status = "accepted"
     db.session.commit()
     return jsonify({"data": _request_dict(leave_request), "message": "Handover acknowledged"})
 
@@ -1535,10 +2599,6 @@ def upload_handover_attachment(request_id):
     uploaded_file.stream.seek(0, os.SEEK_END)
     size_bytes = uploaded_file.stream.tell()
     uploaded_file.stream.seek(0)
-    max_size = 10 * 1024 * 1024
-    if size_bytes > max_size:
-        return _handover_error("FILE_TOO_LARGE", "Attachment must be 10 MB or less", 413)
-
     upload_dir = _handover_upload_dir(request_id)
     os.makedirs(upload_dir, exist_ok=True)
     stored_name = f"{uuid4().hex}{extension}"
@@ -1652,11 +2712,23 @@ def download_handover_pdf(request_id):
 @jwt_required()
 def accept_handover(request_id):
     user = _current_user()
-    leave_request = db.session.get(LeaveRequest, request_id)
+    leave_request = (
+        LeaveRequest.query
+        .filter_by(id=request_id)
+        .with_for_update()
+        .first()
+    )
     if not user or not leave_request:
         return _error("Leave request not found", 404)
     if leave_request.handover_user_id != user.id:
         return _error("Only the assigned delegate can accept this handover", 403)
+    if leave_request.workflow_state == "PENDING_HANDOVER":
+        return _record_handover_decision(
+            leave_request,
+            user,
+            "accept",
+            "PORTAL",
+        )
 
     payload = request.get_json(silent=True) or {}
     statement = (payload.get("statement") or "I have been hereby briefed on work to be undertaken and hereby agree to take responsibility of work to be executed.").strip()
@@ -1679,6 +2751,7 @@ def accept_handover(request_id):
     leave_request.handover_name = full_name
     leave_request.handover_statement = statement
     leave_request.handover_agreed_at = datetime.utcnow()
+    leave_request.handover_status = "accepted"
     leave_request.handover_signature = signature
     leave_request.handover_signature_date = signature_date
     if leave_request.workflow_state == "handover_pending":
@@ -1699,7 +2772,12 @@ def accept_handover(request_id):
 @jwt_required()
 def decline_handover(request_id):
     user = _current_user()
-    leave_request = db.session.get(LeaveRequest, request_id)
+    leave_request = (
+        LeaveRequest.query
+        .filter_by(id=request_id)
+        .with_for_update()
+        .first()
+    )
     if not user or not leave_request:
         return _error("Leave request not found", 404)
     if leave_request.handover_user_id != user.id:
@@ -1709,12 +2787,138 @@ def decline_handover(request_id):
     reason = (payload.get("reason") or "Declined by assigned delegate").strip()
     if not reason:
         return _error("reason is required", 422)
+    if leave_request.workflow_state == "PENDING_HANDOVER":
+        return _record_handover_decision(
+            leave_request,
+            user,
+            "reject",
+            "PORTAL",
+            remarks=reason,
+        )
 
     leave_request.handover_name = user.full_name
     leave_request.handover_statement = f"DECLINED: {reason}"
     leave_request.handover_agreed_at = None
     db.session.commit()
     return jsonify({"data": _request_dict(leave_request), "message": "Handover declined"})
+
+
+@leave_bp.post("/requests/<int:request_id>/handover/renominate")
+@jwt_required()
+def renominate_handover(request_id):
+    user = _current_user()
+    if not user:
+        return _error("User not found or inactive", 404)
+    try:
+        leave_request = (
+            LeaveRequest.query
+            .filter_by(id=request_id)
+            .with_for_update()
+            .first()
+        )
+        if not leave_request:
+            return _error("Leave request not found", 404)
+        if leave_request.user_id != user.id:
+            return _error("Only the applicant can choose another handover colleague", 403)
+        if (
+            leave_request.workflow_state != "HANDOVER_REJECTED"
+            or leave_request.status != "pending"
+        ):
+            return _error("Only a declined handover can be reassigned", 409)
+
+        payload = request.get_json(silent=True) or {}
+        handover_user_id = payload.get("handover_user_id")
+        handover_user = db.session.get(User, handover_user_id) if handover_user_id else None
+        if (
+            not handover_user
+            or handover_user.id == user.id
+            or handover_user.id == leave_request.handover_user_id
+            or not handover_user.is_currently_active()
+            or handover_user.account_status != "approved"
+        ):
+            return _error(
+                "Choose a different active colleague other than yourself",
+                422,
+            )
+        if not (handover_user.phone_number or handover_user.contact_phone):
+            return _error("The handover colleague must have a phone number for SMS", 422)
+
+        reporting_chain = _leave_reporting_chain(user)
+        leave_approvers = (
+            _resolve_leave_approvers(user, reporting_chain)
+            if reporting_chain is not None
+            else None
+        )
+        if (
+            not leave_approvers
+            or leave_approvers[0].id != leave_request.department_manager_id
+            or leave_approvers[1].id != leave_request.general_manager_id
+        ):
+            return _error(
+                "The reporting chain changed; contact an administrator before resubmitting",
+                409,
+            )
+
+        leave_request.handover_user_id = handover_user.id
+        leave_request.handover_name = handover_user.full_name
+        leave_request.handover_status = "pending"
+        leave_request.handover_statement = None
+        leave_request.handover_agreed_at = None
+        leave_request.handover_signature = None
+        leave_request.handover_signature_date = None
+        leave_request.handover_sms_sent_at = None
+        leave_request.workflow_state = "PENDING_HANDOVER"
+        leave_request.approval_stage = "handover"
+        leave_request.status = "pending"
+        leave_request.decision_comment = None
+        leave_request.decided_at = None
+        _invalidate_sms_action_token(leave_request, "handover")
+        db.session.add(Notification(
+            user_id=handover_user.id,
+            title="Handover request",
+            body=f"{user.full_name} asked you to handle work during their leave.",
+            is_read=False,
+        ))
+        db.session.add(_audit(
+            user.id,
+            "leave_handover_renominated",
+            leave_request.id,
+            {
+                "stage_role": "handover",
+                "workflow_state": leave_request.workflow_state,
+                "handover_user_id": handover_user.id,
+            },
+            channel="PORTAL",
+        ))
+        db.session.commit()
+
+        action_token = _issue_sms_action_token(leave_request, "handover")
+        sent, sms_error = _send_and_record_sms(
+            leave_request,
+            handover_user.phone_number or handover_user.contact_phone,
+            _handover_sms_message(leave_request, action_token),
+            "handover_sms_sent_at",
+        )
+        if not sent:
+            return jsonify({
+                "data": _request_dict(leave_request),
+                "error": {
+                    "code": "HANDOVER_SMS_FAILED",
+                    "message": sms_error,
+                    "processed": True,
+                },
+            }), 502
+        return jsonify({
+            "data": _request_dict(leave_request),
+            "message": "A new handover colleague has been nominated",
+        })
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception(
+            "Unable to nominate a new leave handover colleague (request_id=%s)",
+            request_id,
+        )
+        return _error("Unable to nominate a new handover colleague", 500)
 
 
 @leave_bp.post("/requests/<int:request_id>/handover/request-changes")
@@ -1746,11 +2950,12 @@ def remind_handover_delegate(request_id):
     leave_request = db.session.get(LeaveRequest, request_id)
     if not user or not leave_request:
         return _error("Leave request not found", 404)
-    if not _can_manage(user, leave_request):
+    sms_handover = leave_request.workflow_state == "PENDING_HANDOVER"
+    if user.id != leave_request.user_id and not _can_manage(user, leave_request):
         return _error("You cannot remind the delegate for this request", 403)
     if not leave_request.handover_user_id:
         return _error("No delegate is assigned", 409)
-    if leave_request.handover_agreed_at:
+    if leave_request.handover_agreed_at or leave_request.handover_status == "accepted":
         return _error("The delegate has already accepted this handover", 409)
     db.session.add(Notification(
         user_id=leave_request.handover_user_id,
@@ -1758,8 +2963,30 @@ def remind_handover_delegate(request_id):
         body=f"{leave_request.user.full_name} is waiting for you to accept the handover for request #{leave_request.id}.",
         is_read=False,
     ))
-    db.session.add(_audit(user.id, "handover_delegate_reminded", leave_request.id))
+    db.session.add(_audit(
+        user.id,
+        "handover_delegate_reminded",
+        leave_request.id,
+        channel="PORTAL",
+    ))
     db.session.commit()
+    if sms_handover:
+        action_token = _issue_sms_action_token(leave_request, "handover")
+        sent, sms_error = _send_and_record_sms(
+            leave_request,
+            leave_request.handover_user.phone_number or leave_request.handover_user.contact_phone,
+            _handover_sms_message(leave_request, action_token),
+            "handover_sms_sent_at",
+        )
+        if not sent:
+            return jsonify({
+                "data": _request_dict(leave_request),
+                "error": {
+                    "code": "HANDOVER_SMS_FAILED",
+                    "message": sms_error,
+                    "processed": True,
+                },
+            }), 502
     return jsonify({"data": _request_dict(leave_request), "message": "Delegate reminder sent"})
 
 
@@ -1788,7 +3015,7 @@ def get_request_history():
         LeaveRequest.applied_at.desc()
     ).all()
     return jsonify({
-        "data": [_request_dict(item) for item in requests],
+        "data": [_request_dict(item, include_names=True) for item in requests],
         "message": "Leave history retrieved",
     })
 
@@ -1804,7 +3031,7 @@ def get_delegations():
         LeaveRequest.applied_at.desc()
     ).all()
     return jsonify({
-        "data": [_request_dict(item, include_names=True, include_hr_details=role in {"HR_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}) for item in requests],
+        "data": [_request_dict(item, include_names=True, include_leave_details=role in {"SYSTEM_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}) for item in requests],
         "message": "Delegations retrieved",
     })
 
@@ -1822,13 +3049,13 @@ def get_pending_requests():
         and assignment.organizational_role
         in {"general_manager", "department_manager", "team_leader"}
     )
-    is_hr = role in {"HR_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}
+    is_hr = role in {"SYSTEM_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}
     if not is_org_approver and not is_hr:
-        return _error("Manager or HR administrator access is required", 403)
+        return _error("Manager or System Administrator access is required", 403)
     query = LeaveRequest.query.filter(LeaveRequest.status == "pending")
     allowed_states = set()
     if is_hr:
-        allowed_states.add("hr_verification")
+        allowed_states.add("manager_verification")
     if is_org_approver:
         expected_stage = {
             "team_leader": "team_leader_pending",
@@ -1836,6 +3063,10 @@ def get_pending_requests():
             "general_manager": "general_manager_pending",
         }[assignment.organizational_role]
         allowed_states.add(expected_stage)
+        if assignment.organizational_role == "department_manager":
+            allowed_states.add("PENDING_DEPT_MANAGER")
+        elif assignment.organizational_role == "general_manager":
+            allowed_states.add("PENDING_GENERAL_MANAGER")
         if (
             assignment.organizational_role == "department_manager"
             and is_group_leader_substitute(user, assignment.department_id)
@@ -1846,7 +3077,7 @@ def get_pending_requests():
         item
         for item in query.order_by(LeaveRequest.applied_at.asc()).all()
         if (
-            (is_hr and item.workflow_state == "hr_verification")
+            (is_hr and item.workflow_state == "manager_verification")
             or (
                 item.workflow_state in _LEAVE_STAGE_BY_STATE
                 and _leave_approval_actor_matches(
@@ -1869,13 +3100,13 @@ def get_team_calendar():
         return _error("User not found or inactive", 404)
     role = normalize_role(getattr(user, "role", None))
     assignment = get_active_assignment(user.id)
-    is_hr = role in {"HR_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}
+    is_hr = role in {"SYSTEM_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}
     if not is_hr and not (
         assignment
         and assignment.organizational_role
         in {"general_manager", "department_manager", "team_leader"}
     ):
-        return _error("Manager or HR administrator access is required", 403)
+        return _error("Manager or System Administrator access is required", 403)
     query = LeaveRequest.query.filter(
         LeaveRequest.status.in_(("pending", "approved"))
     )
@@ -1890,7 +3121,7 @@ def get_team_calendar():
     requests = query.order_by(LeaveRequest.start_date.asc(), LeaveRequest.applied_at.asc()).all()
     return jsonify({
         "data": [_request_dict(item, include_names=True) for item in requests],
-        "message": "Team calendar retrieved",
+        "message": "Leave calendar retrieved",
     })
 
 
@@ -1904,15 +3135,16 @@ def get_request(request_id):
     if not item:
         return _error("Leave request not found", 404)
     role = normalize_role(getattr(user, "role", None))
-    is_hr = role in {"HR_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}
+    is_hr = role in {"SYSTEM_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}
     chain = _leave_reporting_chain(item.user)
-    can_view_as_manager = bool(chain and any(
-        manager.id == user.id for manager in chain.values()
-    ))
+    can_view_as_manager = bool(
+        user.id in {item.department_manager_id, item.general_manager_id}
+        or (chain and any(manager.id == user.id for manager in chain.values()))
+    )
     if item.user_id != user.id and not is_hr and not can_view_as_manager:
         return _error("You are not allowed to view this request", 403)
     return jsonify({
-        "data": _request_dict(item, include_hr_details=is_hr),
+        "data": _request_dict(item, include_leave_details=is_hr),
         "message": "Leave request retrieved",
     })
 
@@ -1942,7 +3174,12 @@ def cancel_request(request_id):
             )
         item.status = "cancelled"
         item.decided_at = datetime.utcnow()
-        db.session.add(_audit(user.id, "leave_request_cancelled", item.id))
+        db.session.add(_audit(
+            user.id,
+            "leave_request_cancelled",
+            item.id,
+            channel="PORTAL",
+        ))
         db.session.commit()
         return jsonify({
             "data": _request_dict(item),
@@ -1951,6 +3188,138 @@ def cancel_request(request_id):
     except Exception:
         db.session.rollback()
         return _error("Unable to cancel leave request", 500)
+
+
+def _strict_leave_decision(
+    item,
+    user,
+    action,
+    stage_role,
+    payload,
+    comment,
+    channel="PORTAL",
+):
+    if action == "defer":
+        return _error("Deferral is not supported in the two-stage approval workflow", 409)
+    if action == "approve":
+        if _is_handover_pending(item):
+            return _error("Handover pending acceptance", 409)
+        if _is_handover_report_missing(item):
+            return _error("Handover report is required", 409)
+
+    signature = (payload.get("signature") or user.full_name).strip()
+    now = datetime.utcnow()
+    leave_type = db.session.get(LeaveType, item.leave_type_id)
+    balance = _balance_for(item.user_id, item.leave_type_id, item.start_date.year)
+    if (
+        action == "reject" or stage_role == "general_manager"
+    ) and leave_type and leave_type.code.upper() != "UNPAID" and not balance:
+        db.session.rollback()
+        return _error("Leave balance not found", 409)
+
+    db.session.add(LeaveApprovalStep(
+        leave_request_id=item.id,
+        stage_role=stage_role,
+        actor_id=user.id,
+        decision=action,
+        channel=channel,
+        decision_comment=comment or None,
+        signature=signature,
+    ))
+    _invalidate_sms_action_token(item, stage_role)
+    item.approver_id = user.id
+    item.decision_comment = comment or None
+    item.supervisor_decision = action
+    item.supervisor_decision_date = now
+    item.supervisor_name = user.full_name
+    item.supervisor_signature = signature
+    terminal = False
+
+    if action == "reject":
+        item.workflow_state = "REJECTED"
+        item.approval_stage = "complete"
+        item.status = "rejected"
+        item.decided_at = now
+        if balance:
+            balance.pending_days = max(
+                Decimal("0.00"),
+                _decimal(balance.pending_days) - _decimal(item.days_requested),
+            )
+        title = "Leave request rejected"
+        message = f"Your leave request was rejected by the {stage_role.replace('_', ' ')}."
+        terminal = True
+    elif stage_role == "department_manager":
+        item.workflow_state = "PENDING_GENERAL_MANAGER"
+        item.approval_stage = "general_manager"
+        item.status = "pending"
+        item.decided_at = None
+        title = "Leave request forwarded"
+        message = "Your leave request was approved by the Department Manager and forwarded to the General Manager."
+        db.session.add(Notification(
+            user_id=item.general_manager_id,
+            title="Leave request awaiting General Manager approval",
+            body=f"Leave request #{item.id} was approved by the Department Manager and is ready for your review.",
+            is_read=False,
+        ))
+    else:
+        item.workflow_state = "APPROVED"
+        item.approval_stage = "complete"
+        item.status = "approved"
+        item.decided_at = now
+        if balance:
+            days = _decimal(item.days_requested)
+            balance.pending_days = max(
+                Decimal("0.00"), _decimal(balance.pending_days) - days
+            )
+            balance.used_days = _decimal(balance.used_days) + days
+        title = "Leave request approved"
+        message = "Your leave request has been approved by the General Manager."
+        terminal = True
+
+    db.session.add(Notification(
+        user_id=item.user_id,
+        title=title,
+        body=message,
+        is_read=False,
+    ))
+    db.session.add(_audit(
+        user.id,
+        f"leave_request_{action}",
+        item.id,
+        {
+            "stage_role": stage_role,
+            "action": "APPROVED" if action == "approve" else "REJECTED",
+            "decision_comment": comment,
+            "remarks": comment,
+            "workflow_state": item.workflow_state,
+            "signature": signature,
+        },
+        channel=channel,
+    ))
+    db.session.commit()
+    if action == "approve" and stage_role == "department_manager":
+        sent, sms_error = _send_approval_stage_sms(item, "general_manager")
+        if not sent:
+            return jsonify({
+                "data": _request_dict(item),
+                "error": {
+                    "code": "APPROVAL_SMS_FAILED",
+                    "message": sms_error,
+                    "processed": True,
+                },
+            }), 503
+    if terminal:
+        sent, sms_error = _send_final_sms(item)
+        if not sent:
+            return jsonify({
+                "data": _request_dict(item),
+                "error": {
+                    "code": "FINAL_SMS_FAILED",
+                    "message": sms_error,
+                    "processed": True,
+                },
+            }), 503
+    return jsonify({"data": _request_dict(item), "message": message})
 
 
 def _decision(request_id, action):
@@ -1995,6 +3364,9 @@ def _decision(request_id, action):
         if action in ("reject", "defer") and len(comment) < 10:
             return _error("A reason of at least 10 characters is required", 422)
 
+        if item.workflow_state in {"PENDING_DEPT_MANAGER", "PENDING_GENERAL_MANAGER"}:
+            return _strict_leave_decision(item, user, action, stage_role, payload, comment)
+
         try:
             next_state = transition(item, action, user, {
                 "reason": comment,
@@ -2008,6 +3380,7 @@ def _decision(request_id, action):
             stage_role=stage_role,
             actor_id=user.id,
             decision=action,
+            channel="PORTAL",
             decision_comment=comment or None,
             signature=(payload.get("signature") or user.full_name).strip(),
         ))
@@ -2034,9 +3407,9 @@ def _decision(request_id, action):
         else:
             item.status = "pending"
             item.decided_at = None
-            if next_state == "hr_verification":
-                title = "Leave request sent to HR"
-                message = "General Manager approval completed; HR verification is next"
+            if next_state == "manager_verification":
+                title = "Leave request sent to Administration"
+                message = "General Manager approval completed; Administration verification is next"
             else:
                 next_stage = _LEAVE_STAGE_BY_STATE[next_state]
                 title = "Leave request forwarded"
@@ -2056,16 +3429,16 @@ def _decision(request_id, action):
             body=message,
             is_read=False,
         ))
-        if next_state == "hr_verification":
-            hr_verifiers = User.query.filter(
-                db.func.upper(User.role).in_(("HR_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN")),
+        if next_state == "manager_verification":
+            leave_verifiers = User.query.filter(
+                db.func.upper(User.role).in_(("SYSTEM_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN")),
                 User.is_active.is_(True),
                 User.account_status == "approved",
             ).all()
-            for verifier in hr_verifiers:
+            for verifier in leave_verifiers:
                 db.session.add(Notification(
                     user_id=verifier.id,
-                    title="Leave request requires HR verification",
+                    title="Leave request requires Administration verification",
                     body=f"{item.user.full_name}'s leave request #{item.id} completed organizational approval.",
                     is_read=False,
                 ))
@@ -2075,12 +3448,26 @@ def _decision(request_id, action):
             item.id,
             {
                 "stage_role": stage_role,
+                "action": "APPROVED" if action == "approve" else "REJECTED",
                 "decision_comment": comment,
+                "remarks": comment,
                 "workflow_state": next_state,
                 "signature": item.supervisor_signature,
             },
+            channel="PORTAL",
         ))
         db.session.commit()
+        if action == "reject":
+            sent, sms_error = _send_final_sms(item)
+            if not sent:
+                return jsonify({
+                    "data": _request_dict(item),
+                    "error": {
+                        "code": "FINAL_SMS_FAILED",
+                        "message": sms_error,
+                        "processed": True,
+                    },
+                }), 503
         return jsonify({
             "data": _request_dict(item),
             "message": message,
@@ -2114,13 +3501,13 @@ def defer_request(request_id):
 def verify_complete_request(request_id):
     user = _current_user()
     role = normalize_role(getattr(user, "role", None)) if user else None
-    if not user or role not in {"HR_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}:
-        return _error("HR administrator access is required", 403)
+    if not user or role not in {"SYSTEM_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}:
+        return _error("System Administrator access is required", 403)
     item = LeaveRequest.query.filter_by(id=request_id).with_for_update().first()
     if not item:
         return _error("Leave request not found", 404)
-    if item.workflow_state != "hr_verification" or item.status != "pending":
-        return jsonify({"data": None, "error": {"code": "INVALID_TRANSITION", "message": "Request is not ready for HR verification"}}), 409
+    if item.workflow_state != "manager_verification" or item.status != "pending":
+        return jsonify({"data": None, "error": {"code": "INVALID_TRANSITION", "message": "Request is not ready for Administration verification"}}), 409
     chain = _leave_reporting_chain(item.user)
     if chain is None:
         return jsonify({
@@ -2164,13 +3551,23 @@ def verify_complete_request(request_id):
             balance.used_days = _decimal(balance.used_days) + days
         item.status = "approved"
         item.decided_at = datetime.utcnow()
-        item.hr_manager = user.full_name
-        item.hr_verification_date = datetime.utcnow()
-        item.hr_verification_status = "verified"
-        db.session.add(Notification(user_id=item.user_id, title="Leave completed", body="Your leave request has been verified by HR.", is_read=False))
+        item.verification_manager = user.full_name
+        item.manager_verification_date = datetime.utcnow()
+        item.manager_verification_status = "verified"
+        db.session.add(Notification(user_id=item.user_id, title="Leave completed", body="Your leave request has been verified by Administration.", is_read=False))
         db.session.commit()
+        sent, sms_error = _send_final_sms(item)
+        if not sent:
+            return jsonify({
+                "data": _request_dict(item),
+                "error": {
+                    "code": "FINAL_SMS_FAILED",
+                    "message": sms_error,
+                    "processed": True,
+                },
+            }), 503
         return jsonify({"data": _request_dict(item), "message": "Leave request verified and completed"})
     except Exception:
         db.session.rollback()
-        current_app.logger.exception("Unable to complete HR leave verification")
-        return _error("Unable to complete HR verification", 500)
+        current_app.logger.exception("Unable to complete Administration leave verification")
+        return _error("Unable to complete Administration verification", 500)

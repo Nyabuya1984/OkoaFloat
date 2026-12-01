@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { apiUrl } from '../services/apiConfig';
 import { getAuthToken } from '../services/authStorage';
 import LogInteractionModal from './LogInteractionModal';
+import DebtReminderComposer from './DebtReminderComposer';
 import apiClient from '../services/debtCollectionApi';
 import CollectorDashboard from './CollectorDashboard';
 import CollectorInteractionTable from './CollectorInteractionTable';
@@ -51,10 +52,10 @@ const DebtEntryDetails = ({ record }) => {
   const fields = [
     ['First name', record.first_name],
     ['Other names', record.other_names],
-    ['Agent phone', record.agent_number],
+    ['Agent phone', record.primary_phone || record.agent_msisdn || record.agent_number],
     ['Owner phone', record.owner_msisdn],
     ['Operator phone', record.operator_msisdn],
-    ['Agent number', record.agent_no],
+    ['Agent number', record.agent_number || record.agent_no],
     ['Store number', record.store_number],
     ['Business name', record.business_name],
     ['Location', record.business_location],
@@ -96,8 +97,10 @@ export default function DebtCollectionPage({ compact = false }) {
   const [analytics, setAnalytics] = useState(null);
   const [analyticsDates, setAnalyticsDates] = useState({ from: '', to: '' });
   const [analyticsCollectorId, setAnalyticsCollectorId] = useState('');
+  const [analyticsLocation, setAnalyticsLocation] = useState('');
+  const [analyticsDisposition, setAnalyticsDisposition] = useState('');
   const [performance, setPerformance] = useState(null);
-  const [filters, setFilters] = useState({ q: '', agent_name: '', agent_number: '', business_name: '', status: '', location: '', store_number: '', min_balance: '', max_balance: '', overdue_days: '', collector_id: '', collector_capacity: '' });
+  const [filters, setFilters] = useState({ q: '', agent_name: '', agent_number: '', primary_phone: '', business_name: '', status: '', location: '', store_number: '', min_balance: '', max_balance: '', overdue_days: '', collector_id: '', collector_capacity: '' });
   const [appliedFilters, setAppliedFilters] = useState('');
   const [selectedLoans, setSelectedLoans] = useState([]);
   const [portfolioSort, setPortfolioSort] = useState({ key: 'agent_name', direction: 'asc' });
@@ -107,7 +110,7 @@ export default function DebtCollectionPage({ compact = false }) {
   const [multiViewOpen, setMultiViewOpen] = useState(false);
   const [recordFeedback, setRecordFeedback] = useState(null);
   const [dailyReportsExpanded, setDailyReportsExpanded] = useState(!compact);
-  const [collectorId, setCollectorId] = useState('');
+  const [collectorIds, setCollectorIds] = useState([]);
   const [assignmentReason, setAssignmentReason] = useState('');
   const [distributionOpen, setDistributionOpen] = useState(false);
   const [debtor, setDebtor] = useState(emptyDebtor);
@@ -124,6 +127,8 @@ export default function DebtCollectionPage({ compact = false }) {
   const loadSequence = useRef(0);
   const [openCalls, setOpenCalls] = useState(null);
   const [logInteractionLoan, setLogInteractionLoan] = useState(null);
+  const [reminderLoanIds, setReminderLoanIds] = useState(null);
+  const [smsDeliveryRefresh, setSmsDeliveryRefresh] = useState(0);
   const [callLogs, setCallLogs] = useState({});
   const [loadingCallLogs, setLoadingCallLogs] = useState({});
   const [callDrafts, setCallDrafts] = useState({});
@@ -173,13 +178,20 @@ export default function DebtCollectionPage({ compact = false }) {
     : null;
   const selectedRecords = records.filter((item) => selectedLoans.includes(item.id));
   const canManage = Boolean(summary.permissions?.can_manage);
+  const canManagePortfolio = Boolean(
+    summary.permissions?.can_manage_portfolio ?? summary.permissions?.can_manage,
+  );
   const canViewAll = Boolean(summary.permissions?.can_view_all);
   const canViewAllDebtors = Boolean(summary.permissions?.can_view_all_debtors);
   const canViewTeam = Boolean(summary.permissions?.can_view_team);
   const isGeneralManagerView = Boolean(summary.permissions?.is_general_manager);
   const canPermanentlyDelete = Boolean(summary.permissions?.can_permanently_delete);
-  const canEditRecords = canManage || canPermanentlyDelete;
-  const canSelectLoans = canManage || canPermanentlyDelete || canViewAll || canViewTeam;
+  const canEditRecords = canManagePortfolio || canPermanentlyDelete;
+  const canSendReminders = Boolean(
+    summary.permissions?.can_send_reminders
+      ?? (canManagePortfolio || summary.permissions?.can_collect),
+  );
+  const canSelectLoans = canManagePortfolio || canPermanentlyDelete || canViewAll || canViewTeam || canSendReminders;
   const selectedHaveAssignments = records.some((item) => selectedLoans.includes(item.id) && item.collector_id);
   const allocationCollectors = filters.collector_capacity === ''
     ? collectors
@@ -188,6 +200,20 @@ export default function DebtCollectionPage({ compact = false }) {
   const showMessage = (text, type = 'success') => {
     setMessageType(type);
     setMessage(text);
+  };
+
+  const openReminderComposer = (loanIds, keepInteractionOpen = false) => {
+    if (!keepInteractionOpen) {
+      setLogInteractionLoan(null);
+      setOpenCalls(null);
+    }
+    setReminderLoanIds(loanIds);
+  };
+
+  const handleReminderCreated = () => {
+    setSelectedLoans([]);
+    setSmsDeliveryRefresh((current) => current + 1);
+    loadData();
   };
 
   const setDebtorField = (field) => (event) => {
@@ -219,7 +245,7 @@ export default function DebtCollectionPage({ compact = false }) {
       setLoading(false);
 
       const permissions = summaryData.permissions || {};
-      if (!permissions.can_manage && !permissions.can_view_all && !permissions.can_view_team) {
+      if (!permissions.can_manage_portfolio && !permissions.can_manage && !permissions.can_view_all && !permissions.can_view_team) {
         setRecordsLoading(false);
         setAnalyticsLoading(false);
         return;
@@ -231,7 +257,7 @@ export default function DebtCollectionPage({ compact = false }) {
       );
       const supplementalPromise = (async () => {
         try {
-          if (permissions.can_manage) {
+          if (permissions.can_manage_portfolio || permissions.can_manage) {
             const [collectorsResponse, analyticsResponse, followUpsResponse] = await Promise.all([
               apiClient.get('/api/debt-collection/collectors', { headers }),
               apiClient.get('/api/debt-collection/analytics', { headers }),
@@ -339,18 +365,26 @@ export default function DebtCollectionPage({ compact = false }) {
 
   const assignSelected = async (event) => {
     event.preventDefault();
-    if (!collectorId || selectedLoans.length === 0) return;
+    if (collectorIds.length === 0 || selectedLoans.length === 0) return;
     const selectedHaveAssignments = records.some((item) => selectedLoans.includes(item.id) && item.collector_id);
     if (selectedHaveAssignments && !assignmentReason.trim()) {
       showMessage('A reason is required when reassigning accounts.', 'error');
       return;
     }
     try {
-      const result = await request('/api/debt-collection/assignments/bulk', { method: 'POST', body: JSON.stringify({ collector_id: Number(collectorId), loan_ids: selectedLoans, reason: assignmentReason.trim() || undefined }) });
-      const collector = collectors.find((item) => item.id === Number(collectorId));
-      showMessage(`${result.assigned} loan${result.assigned === 1 ? '' : 's'} allocated${collector ? ` to ${collector.full_name}` : ''}.`);
+      const result = await request('/api/debt-collection/assignments/distribute', {
+        method: 'POST',
+        body: JSON.stringify({
+          collector_ids: collectorIds.map(Number),
+          loan_ids: selectedLoans,
+          reason: assignmentReason.trim() || undefined,
+        }),
+      });
+      showMessage(
+        `${result.assigned} account${result.assigned === 1 ? '' : 's'} distributed across ${collectorIds.length} collector${collectorIds.length === 1 ? '' : 's'}.`,
+      );
       setSelectedLoans([]);
-      setCollectorId('');
+      setCollectorIds([]);
       setAssignmentReason('');
       setDistributionOpen(false);
       await loadData();
@@ -450,10 +484,10 @@ export default function DebtCollectionPage({ compact = false }) {
         body: JSON.stringify({
           first_name: draft.first_name,
           other_names: draft.other_names,
-          agent_msisdn: draft.agent_number,
+          agent_msisdn: draft.primary_phone || draft.agent_msisdn || draft.agent_number,
           owner_msisdn: draft.owner_msisdn,
           operator_msisdn: draft.operator_msisdn,
-          agent_no: draft.agent_no,
+          agent_number: draft.agent_number || draft.agent_no,
           store_number: draft.store_number,
           business_name: draft.business_name,
           location: draft.business_location,
@@ -710,10 +744,51 @@ export default function DebtCollectionPage({ compact = false }) {
     }
   };
 
+  const downloadExcelTemplate = async () => {
+    try {
+      const response = await apiClient.get(
+        apiUrl('/api/debt-collection/import/template.xlsx'),
+        { responseType: 'blob' },
+      );
+      const url = URL.createObjectURL(response.data);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'debt-portfolio-template.xlsx';
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      showMessage(err.message || 'Unable to download the Excel template.', 'error');
+    }
+  };
+
+  const downloadAnalyticsReport = async (report, format) => {
+    try {
+      const params = new URLSearchParams(Object.entries(analyticsDates).filter(([, value]) => value));
+      if (analyticsCollectorId) params.set('collector_id', analyticsCollectorId);
+      if (analyticsLocation) params.set('location', analyticsLocation);
+      if (analyticsDisposition) params.set('disposition', analyticsDisposition);
+      const query = params.toString();
+      const response = await apiClient.get(
+        apiUrl(`/api/debt-collection/analytics/${report}.${format}${query ? `?${query}` : ''}`),
+        { responseType: 'blob' },
+      );
+      const url = URL.createObjectURL(response.data);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `${report}-debt-collection.${format}`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      showMessage(err.message || 'Unable to export the debt collection report.', 'error');
+    }
+  };
+
   const filterAnalytics = async (event) => {
     event.preventDefault();
     const params = new URLSearchParams(Object.entries(analyticsDates).filter(([, value]) => value));
     if (analyticsCollectorId) params.set('collector_id', analyticsCollectorId);
+    if (analyticsLocation) params.set('location', analyticsLocation);
+    if (analyticsDisposition) params.set('disposition', analyticsDisposition);
     try {
       setAnalytics(await request(`/api/debt-collection/analytics${params.toString() ? `?${params}` : ''}`));
     } catch (err) {
@@ -763,7 +838,8 @@ export default function DebtCollectionPage({ compact = false }) {
         ...current,
         [record.debtor_id]: current[record.debtor_id] || {
           ...record,
-          agent_number: record.agent_number || '',
+          agent_number: record.agent_no || record.agent_number || '',
+          primary_phone: record.primary_phone || record.agent_msisdn || record.agent_number || '',
           business_location: record.business_location || '',
         },
       }));
@@ -796,11 +872,15 @@ export default function DebtCollectionPage({ compact = false }) {
     );
   }
 
-  if (!canManage && !canViewAll && !canViewTeam) {
-    return <CollectorDashboard compact={compact} teamMode={canViewTeam} />;
+  if (!canManagePortfolio && !canViewAll && !canViewTeam) {
+    return <CollectorDashboard
+      compact={compact}
+      teamMode={canViewTeam}
+      canSendReminders={canSendReminders}
+    />;
   }
 
-  if (compact && !canManage && !canViewTeam) {
+  if (compact && !canManagePortfolio && !canViewTeam) {
     return (
       <section className="leave-section" id="debt-collection" aria-label="Debt collection summary">
         <div className="leave-section-heading">
@@ -811,18 +891,18 @@ export default function DebtCollectionPage({ compact = false }) {
         </div>
         <div className="report-card-grid">
           <div className="report-card"><span>{canViewAll ? 'Total outstanding' : 'My total outstanding'}</span><strong>{formatMoney(summary.total_outstanding)}</strong></div>
-          {!canManage && <div className="report-card"><span>Promises to pay today</span><strong>{performance?.periods?.daily?.promises_to_pay || 0}</strong></div>}
-          {!canManage && <div className="report-card"><span>Recovered today</span><strong>{formatMoney(performance?.periods?.daily?.recovered)}</strong></div>}
-          {canManage && <div className="report-card"><span>Active accounts</span><strong>{summary.active_accounts || 0}</strong></div>}
-          {canManage && <div className="report-card"><span>Overdue</span><strong>{summary.overdue_accounts || 0}</strong></div>}
-          {canManage && <div className="report-card"><span>Recovered</span><strong>{formatMoney(summary.recovered_to_date)}</strong></div>}
+          {!canManagePortfolio && <div className="report-card"><span>Promises to pay today</span><strong>{performance?.periods?.daily?.promises_to_pay || 0}</strong></div>}
+          {!canManagePortfolio && <div className="report-card"><span>Recovered today</span><strong>{formatMoney(performance?.periods?.daily?.recovered)}</strong></div>}
+          {canManagePortfolio && <div className="report-card"><span>Active accounts</span><strong>{summary.active_accounts || 0}</strong></div>}
+          {canManagePortfolio && <div className="report-card"><span>Overdue</span><strong>{summary.overdue_accounts || 0}</strong></div>}
+          {canManagePortfolio && <div className="report-card"><span>Recovered</span><strong>{formatMoney(summary.recovered_to_date)}</strong></div>}
         </div>
-        {canManage && !compact && (
+        {canManagePortfolio && !compact && (
           <CollectorInteractionTable
             interactions={analytics?.interactions || []}
             loading={analyticsLoading}
             onOpenLoan={openLoanFromReport}
-            onImportClick={canManage ? handleImportAction : undefined}
+            onImportClick={canManagePortfolio ? handleImportAction : undefined}
             importReady={Boolean(importFile)}
             importing={importing}
           />
@@ -833,18 +913,35 @@ export default function DebtCollectionPage({ compact = false }) {
             {error && <div className="leave-alert error" role="alert">{error}</div>}
             {recordsError && <div className="leave-alert error" role="alert">{recordsError}</div>}
             {!recordsLoading && !error && !recordsError && (
+              <>
+              {canSendReminders && selectedLoans.length > 0 && (
+                <div className="debt-portfolio-sticky-controls">
+                  <div className="debt-assignment-bar" aria-label="Selected account actions">
+                    <strong aria-live="polite">{selectedLoans.length} selected</strong>
+                    <button
+                      type="button"
+                      className="leave-primary-button"
+                      onClick={() => openReminderComposer(selectedLoans.filter((id) => records.some((record) => record.id === id)))}
+                      disabled={!selectedLoans.some((id) => records.some((record) => record.id === id))}
+                    >Review &amp; Send SMS ({selectedLoans.length})</button>
+                    <button type="button" className="leave-text-button" onClick={() => setSelectedLoans([])}>Clear selection</button>
+                  </div>
+                </div>
+              )}
               <div className="sales-visit-table-wrap debt-compact-table">
                 <table className="leave-table">
-                  <thead><tr><th>Client / Business</th><th>Actions</th><th>Loan balance</th><th>Status</th></tr></thead>
+                  <thead><tr>{canSendReminders && <th className="debt-selection-cell"><label className="debt-checkbox-target" title="Select all visible accounts"><input aria-label="Select all loans" type="checkbox" checked={records.length > 0 && records.every((item) => selectedLoans.includes(item.id))} onChange={(event) => setSelectedLoans((current) => event.target.checked ? Array.from(new Set([...current, ...records.map((item) => item.id)])) : current.filter((id) => !records.some((item) => item.id === id)))} /></label></th>}<th>Client / Business</th><th>Actions</th><th>Loan balance</th><th>Status</th></tr></thead>
                   <tbody>
                     {records.length === 0
-                      ? <tr><td colSpan="4">{canManage ? 'No debt collection records available.' : 'No accounts are currently assigned to you.'}</td></tr>
+                      ? <tr><td colSpan={canSendReminders ? 5 : 4}>{canManagePortfolio ? 'No debt collection records available.' : 'No accounts are currently assigned to you.'}</td></tr>
                       : records.map((item) => (
                         <React.Fragment key={item.id}>
                           <tr data-loan-id={item.id} className={item.is_duplicate ? 'debt-duplicate-row' : undefined}>
-                            <td><strong>{item.agent_name}</strong><small>{item.business_name} · {item.business_location || 'Location not set'}</small><a className="debt-client-phone" href={`tel:${item.agent_number}`}>{item.agent_number}</a></td>
+                            {canSendReminders && <td className="debt-selection-cell"><label className="debt-checkbox-target" title={`Select ${item.agent_name}`}><input aria-label={`Select ${item.agent_name}`} type="checkbox" checked={selectedLoans.includes(item.id)} onChange={(event) => setSelectedLoans((current) => event.target.checked ? [...current, item.id] : current.filter((id) => id !== item.id))} /></label></td>}
+                            <td><strong>{item.agent_name}</strong><small>{item.business_name} · {item.business_location || 'Location not set'}</small><a className="debt-client-phone" href={`tel:${item.primary_phone || item.agent_msisdn || item.agent_number}`}>{item.primary_phone || item.agent_msisdn || item.agent_number}</a></td>
                             <td className="debt-action-cell">
-                              {canManage && <button type="button" className="leave-primary-button debt-log-call" onClick={() => setLogInteractionLoan(item)}>Log Call</button>}
+                              {canSendReminders && Number(item.outstanding_amount ?? item.loan_balance) > 0 && <button type="button" className="leave-secondary-button debt-send-reminder-button" onClick={() => openReminderComposer([item.id])}>SMS reminder</button>}
+                              {canManagePortfolio && <button type="button" className="leave-primary-button debt-log-call" onClick={() => setLogInteractionLoan(item)}>Log Call</button>}
                               <button type="button" className="leave-text-button" aria-expanded={openCalls === item.id} onClick={() => toggleCalls(item.id)}>{openCalls === item.id ? 'Hide history' : 'View history'}</button>
                               {canPermanentlyDelete && <button type="button" className="leave-text-button debt-permanent-delete-button" onClick={() => permanentlyDeleteLoanRecord(item)}>Delete permanently</button>}
                               {canPermanentlyDelete && <button type="button" className="leave-text-button debt-permanent-delete-button" onClick={() => permanentlyDeleteClient(item)}>Delete client</button>}
@@ -854,7 +951,7 @@ export default function DebtCollectionPage({ compact = false }) {
                           </tr>
                           {openCalls === item.id && (
                             <tr className="debt-compact-history-row">
-                              <td colSpan="4">
+                              <td colSpan={canSendReminders ? 5 : 4}>
                                 <section className="debt-call-history debt-compact-history" aria-label={`Interaction history for ${item.agent_name}`}>
                                   <strong>Interaction history · {item.agent_name}</strong>
                                   <DebtEntryDetails record={item} />
@@ -882,6 +979,7 @@ export default function DebtCollectionPage({ compact = false }) {
                   </tbody>
                 </table>
               </div>
+              </>
             )}
         </>
         {logInteractionLoan && (
@@ -889,8 +987,16 @@ export default function DebtCollectionPage({ compact = false }) {
             loan={logInteractionLoan}
             onClose={() => setLogInteractionLoan(null)}
             onSave={(payload) => saveInteraction(logInteractionLoan.id, payload)}
+            onSendReminder={() => openReminderComposer([logInteractionLoan.id], true)}
+            smsDeliveryRefreshKey={smsDeliveryRefresh}
           />
         )}
+        {reminderLoanIds && <DebtReminderComposer
+          loanIds={reminderLoanIds}
+          loans={records}
+          onClose={() => setReminderLoanIds(null)}
+          onSent={handleReminderCreated}
+        />}
       </section>
     );
   }
@@ -899,13 +1005,13 @@ export default function DebtCollectionPage({ compact = false }) {
     <section className={`sales-reports-page debt-collection-page${compact ? ' debt-collection-page-compact' : ''}`} id="debt-collection">
       <div className="sales-page-hero">
         <div>
-          <p className="leave-kicker">{canManage ? 'PORTFOLIO MANAGEMENT' : isGeneralManagerView ? 'GENERAL MANAGER · DEPARTMENT REPORT' : canViewAll ? 'ADMIN · DEPARTMENT REPORT' : canViewTeam ? 'ALL PORTFOLIO DEBTORS · READ ONLY' : 'COLLECTOR WORKSPACE'}</p>
-          <h2>{canManage || canViewAll || canViewTeam ? 'Debt Collection' : 'My Assigned Portfolio'}</h2>
-          <p className="leave-muted">{canManage ? 'Allocate accounts, monitor recovery, and manage outstanding balances.' : canViewTeam ? 'Browse every debtor in the debt-collection portfolio. Your summary and follow-ups remain limited to your team.' : canViewAll ? 'Read-only department-wide portfolio, recovery, and follow-up activity.' : 'Work your allocated accounts and record every client interaction.'}</p>
+          <p className="leave-kicker">{canManagePortfolio ? 'PORTFOLIO MANAGEMENT' : isGeneralManagerView ? 'GENERAL MANAGER · DEPARTMENT REPORT' : canViewAll ? 'ADMIN · DEPARTMENT REPORT' : canViewTeam ? 'TEAM PORTFOLIO' : 'COLLECTOR WORKSPACE'}</p>
+          <h2>{canManagePortfolio || canViewAll || canViewTeam ? 'Debt Collection' : 'My Assigned Portfolio'}</h2>
+          <p className="leave-muted">{canManagePortfolio ? 'Allocate accounts, monitor recovery, and manage outstanding balances.' : canViewTeam ? 'Review your team’s assigned accounts, reports, and follow-ups.' : canViewAll ? 'Read-only department-wide portfolio, recovery, and follow-up activity.' : 'Work your allocated accounts and record every client interaction.'}</p>
         </div>
       </div>
 
-      {canViewAllDebtors && canViewTeam && !canViewAll && (
+      {canViewAllDebtors && canViewTeam && !canViewAll && !canManagePortfolio && (
         <section className="debt-scope-notice" aria-label="All debtor list information">
           <div>
             <strong>All portfolio debtors</strong>
@@ -915,7 +1021,7 @@ export default function DebtCollectionPage({ compact = false }) {
         </section>
       )}
 
-      {canManage && (
+      {canManagePortfolio && (
         <section className="debt-import-toolbar" aria-label="Import debtor list">
           <div>
             <p className="leave-kicker">PORTFOLIO CONTROLS</p>
@@ -928,6 +1034,7 @@ export default function DebtCollectionPage({ compact = false }) {
               <button className="leave-secondary-button" type="button" onClick={() => importInput.current?.click()} disabled={importing}>Choose CSV / Excel</button>
               <button className="leave-primary-button" type="button" onClick={handleImportAction} disabled={importing}>{importing ? 'Importing…' : importFile ? 'Import portfolio' : 'Choose file to import'}</button>
               <button className="leave-secondary-button" type="button" onClick={downloadDebtCollectionTemplate}>Download CSV template</button>
+              <button className="leave-secondary-button" type="button" onClick={downloadExcelTemplate}>Download Excel template</button>
             </div>
             {!compact && <div className="debt-export-actions">
               <button type="button" className="leave-secondary-button" onClick={() => downloadPortfolio('csv')}>Export CSV</button>
@@ -936,7 +1043,7 @@ export default function DebtCollectionPage({ compact = false }) {
           </div>
         </section>
       )}
-      {canManage && <DebtCollectionImportStatus fileName={importFile?.name} status={importStatus} progress={importProgress} message={importFeedback} issues={importIssues} />}
+      {canManagePortfolio && <DebtCollectionImportStatus fileName={importFile?.name} status={importStatus} progress={importProgress} message={importFeedback} issues={importIssues} />}
 
       {loading && <p className="leave-empty" role="status">Loading debt collection portfolio summary…</p>}
       {recordsLoading && <p className="leave-empty" role="status">Loading debt collection accounts…</p>}
@@ -981,7 +1088,7 @@ export default function DebtCollectionPage({ compact = false }) {
                   interactions={analytics?.interactions || []}
                   loading={analyticsLoading}
                   onOpenLoan={openLoanFromReport}
-                  onImportClick={canManage ? handleImportAction : undefined}
+                  onImportClick={canManagePortfolio ? handleImportAction : undefined}
                   importReady={Boolean(importFile)}
                   importing={importing}
                 />
@@ -989,7 +1096,7 @@ export default function DebtCollectionPage({ compact = false }) {
             </section>
           )}
 
-          {canManage && !compact ? (
+          {canManagePortfolio && !compact ? (
             <>
               <section className="leave-section debt-manager-tools">
                 <div className="leave-section-heading"><div><p className="leave-kicker">PORTFOLIO CONTROLS</p><h3>Debtor management</h3></div></div>
@@ -1016,8 +1123,11 @@ export default function DebtCollectionPage({ compact = false }) {
 
               {analytics && <section className="leave-section debt-analytics">
                 <div className="leave-section-heading"><div><p className="leave-kicker">RECOVERY MONITOR</p><h3>Portfolio health and collector performance</h3></div></div>
-                <form className="debt-analytics-filter" onSubmit={filterAnalytics}><label>From<input type="date" value={analyticsDates.from} onChange={(event) => setAnalyticsDates({ ...analyticsDates, from: event.target.value })} /></label><label>To<input type="date" value={analyticsDates.to} onChange={(event) => setAnalyticsDates({ ...analyticsDates, to: event.target.value })} /></label><label>Representative<select value={analyticsCollectorId} onChange={(event) => setAnalyticsCollectorId(event.target.value)}><option value="">All representatives</option>{collectors.map((collector) => <option key={collector.id} value={collector.id}>{collector.full_name}</option>)}</select></label><button className="leave-secondary-button" type="submit">Filter reports</button></form>
-                <div className="report-card-grid"><div className="report-card"><span>Book accounts</span><strong>{analytics.portfolio.accounts}</strong></div><div className="report-card"><span>Current outstanding</span><strong>{formatMoney(analytics.portfolio.outstanding)}</strong></div><div className="report-card"><span>Period recovered</span><strong>{formatMoney(analytics.period_recovered)}</strong></div><div className="report-card"><span>Period calls</span><strong>{analytics.period_calls}</strong></div></div>
+                <form className="debt-analytics-filter" onSubmit={filterAnalytics}><label>From<input type="date" value={analyticsDates.from} onChange={(event) => setAnalyticsDates({ ...analyticsDates, from: event.target.value })} /></label><label>To<input type="date" value={analyticsDates.to} onChange={(event) => setAnalyticsDates({ ...analyticsDates, to: event.target.value })} /></label><label>Representative<select value={analyticsCollectorId} onChange={(event) => setAnalyticsCollectorId(event.target.value)}><option value="">All representatives</option>{collectors.map((collector) => <option key={collector.id} value={collector.id}>{collector.full_name}</option>)}</select></label><label>Business location<input value={analyticsLocation} onChange={(event) => setAnalyticsLocation(event.target.value)} /></label><label>Disposition<select value={analyticsDisposition} onChange={(event) => setAnalyticsDisposition(event.target.value)}><option value="">All dispositions</option>{[['phone_off', 'Phone off / unreachable'], ['no_answer', 'Ringing / no answer'], ['wrong_number', 'Wrong number'], ['negotiation', 'Negotiation'], ['promise_to_pay', 'Promise to pay'], ['callback_requested', 'Callback requested'], ['partial_payment', 'Partial payment'], ['full_payment', 'Full payment']].map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label><button className="leave-secondary-button" type="submit">Filter reports</button></form>
+                <div className="debt-export-actions"><button type="button" className="leave-secondary-button" onClick={() => downloadAnalyticsReport('portfolio', 'xlsx')}>Export portfolio Excel</button><button type="button" className="leave-secondary-button" onClick={() => downloadAnalyticsReport('portfolio', 'pdf')}>Export portfolio PDF</button><button type="button" className="leave-secondary-button" onClick={() => downloadAnalyticsReport('performance', 'xlsx')}>Export collector Excel</button><button type="button" className="leave-secondary-button" onClick={() => downloadAnalyticsReport('performance', 'pdf')}>Export collector PDF</button></div>
+                <div className="report-card-grid"><div className="report-card"><span>Book accounts</span><strong>{analytics.portfolio.accounts}</strong></div><div className="report-card"><span>Principal</span><strong>{formatMoney(analytics.portfolio.principal)}</strong></div><div className="report-card"><span>Current outstanding</span><strong>{formatMoney(analytics.portfolio.outstanding)}</strong></div><div className="report-card"><span>Recovery rate</span><strong>{analytics.portfolio.recovery_rate}%</strong></div><div className="report-card"><span>Period recovered</span><strong>{formatMoney(analytics.period_recovered)}</strong></div><div className="report-card"><span>Period calls</span><strong>{analytics.period_calls}</strong></div></div>
+                <div className="debt-aging-grid" aria-label="Portfolio aging buckets">{Object.entries(analytics.portfolio.aging_buckets || {}).map(([bucket, value]) => <div key={bucket}><span>{bucket} days</span><strong>{value.accounts} accounts</strong><small>{formatMoney(value.outstanding)} outstanding</small></div>)}</div>
+                <div className="debt-aging-grid" aria-label="Collection disposition breakdown">{Object.entries(analytics.disposition_breakdown || {}).map(([disposition, count]) => <div key={disposition}><span>{disposition.replace(/_/g, ' ')}</span><strong>{count} interactions</strong></div>)}</div>
                 <div className="debt-recovery-trends" aria-label="Daily recovery trend">
                   <strong>Recovery trends</strong>
                   {analytics.recovery_trends?.length ? analytics.recovery_trends.map((trend) => {
@@ -1034,15 +1144,17 @@ export default function DebtCollectionPage({ compact = false }) {
             null
           )}
 
-          {canManage && <div className="leave-section-heading debt-portfolio-heading"><div><p className="leave-kicker">{archiveView ? 'ARCHIVED RECORDS' : 'MASTER DEBTOR LIST'}</p><h3>{archiveView ? 'Archived accounts' : 'Portfolio accounts'}</h3><p className="leave-muted">{archiveView ? 'Archived accounts are retained and can be restored.' : 'Filter, review, update, and allocate the full outstanding portfolio.'}</p></div><div className="debt-record-view-toggle" role="group" aria-label="Portfolio record view"><button type="button" aria-pressed={!archiveView} className={!archiveView ? 'active' : ''} onClick={() => { setArchiveView(false); setSelectedLoans([]); }}>Active portfolio</button><button type="button" aria-pressed={archiveView} className={archiveView ? 'active' : ''} onClick={() => { setArchiveView(true); setSelectedLoans([]); }}>Archive</button></div></div>}
+          {!canManagePortfolio && canViewAllDebtors && <div className="leave-section-heading debt-portfolio-heading"><div><p className="leave-kicker">ALL PORTFOLIO DEBTORS · READ ONLY</p><h3>All portfolio debtors</h3><p className="leave-muted">Review records across the portfolio. Editing and archive actions are restricted to portfolio managers.</p></div></div>}
+          {canManagePortfolio && <div className="leave-section-heading debt-portfolio-heading"><div><p className="leave-kicker">{archiveView ? 'ARCHIVED RECORDS' : 'MASTER DEBTOR LIST'}</p><h3>{archiveView ? 'Archived accounts' : 'Portfolio accounts'}</h3><p className="leave-muted">{archiveView ? 'Archived accounts are retained and can be restored.' : 'Filter, review, update, and allocate the full outstanding portfolio.'}</p></div><div className="debt-record-view-toggle" role="group" aria-label="Portfolio record view"><button type="button" aria-pressed={!archiveView} className={!archiveView ? 'active' : ''} onClick={() => { setArchiveView(false); setSelectedLoans([]); }}>Active portfolio</button><button type="button" aria-pressed={archiveView} className={archiveView ? 'active' : ''} onClick={() => { setArchiveView(true); setSelectedLoans([]); }}>Archive</button></div></div>}
           {canSelectLoans && selectedLoans.length > 0 && (
             <div className="debt-portfolio-sticky-controls">
               <div className="debt-assignment-bar" aria-label="Selected record actions">
                 <strong aria-live="polite">{selectedLoans.length} selected</strong>
                 <button type="button" className="leave-secondary-button debt-selected-view-button" onClick={() => selectedLoans.length === 1 ? openSelectedRecord('view') : setMultiViewOpen(true)} disabled={!selectedRecords.length} title={selectedLoans.length === 1 ? 'View selected record' : 'View all selected records'}>View selected</button>
+                {canSendReminders && !archiveView && <button type="button" className="leave-primary-button" onClick={() => openReminderComposer(selectedRecords.map((record) => record.id))} disabled={!selectedRecords.length}>Review &amp; Send SMS ({selectedRecords.length})</button>}
                 {canEditRecords && <button type="button" className="leave-secondary-button debt-selected-edit-button" onClick={() => openSelectedRecord('edit')} disabled={selectedLoans.length !== 1 || !selectedRecord || archiveView} title={selectedLoans.length === 1 ? 'Edit selected record' : 'Select one record to edit its details'}>Edit</button>}
-                {canManage && !archiveView && <button type="button" className="leave-primary-button" onClick={() => setDistributionOpen(true)} disabled={archiving}>Distribute List</button>}
-                {canManage && (archiveView
+                {canManagePortfolio && !archiveView && <button type="button" className="leave-primary-button" onClick={() => setDistributionOpen(true)} disabled={archiving}>Distribute List</button>}
+                {canManagePortfolio && (archiveView
                   ? <button type="button" className="leave-secondary-button" onClick={restoreSelectedLoans} disabled={archiving}>Restore selected</button>
                   : <button type="button" className="leave-secondary-button debt-archive-button" onClick={archiveSelectedLoans} disabled={archiving}>Archive selected</button>)}
                 {canPermanentlyDelete && <button type="button" className="leave-secondary-button debt-permanent-delete-button" onClick={permanentlyDeleteSelectedLoans} disabled={archiving}>Delete selected permanently</button>}
@@ -1054,9 +1166,9 @@ export default function DebtCollectionPage({ compact = false }) {
           <form className="debt-filter-bar" onSubmit={applyFilters}>
             <label>Search<input value={filters.q} onChange={(event) => setFilters({ ...filters, q: event.target.value })} placeholder="Agent ID or collector name / number" /></label>
             <label>Status<select value={filters.status} onChange={(event) => setFilters({ ...filters, status: event.target.value })}><option value="">All statuses</option>{Object.entries(statusLabels).map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
-            {canManage && <><label>Agent name<input value={filters.agent_name} onChange={(event) => setFilters({ ...filters, agent_name: event.target.value })} /></label><label>Agent phone / number<input value={filters.agent_number} onChange={(event) => setFilters({ ...filters, agent_number: event.target.value })} /></label><label>Business name<input value={filters.business_name} onChange={(event) => setFilters({ ...filters, business_name: event.target.value })} /></label><label>Location<input value={filters.location} onChange={(event) => setFilters({ ...filters, location: event.target.value })} /></label><label>Store number<input value={filters.store_number} onChange={(event) => setFilters({ ...filters, store_number: event.target.value })} /></label><label>Collector<select value={filters.collector_id} onChange={(event) => setFilters({ ...filters, collector_id: event.target.value })}><option value="">All collectors</option>{collectors.map((collector) => <option key={collector.id} value={collector.id}>{collector.full_name} ({collector.active_accounts} active)</option>)}</select></label><label>Max collector load<input type="number" min="0" step="1" value={filters.collector_capacity} onChange={(event) => setFilters({ ...filters, collector_capacity: event.target.value })} placeholder="Active accounts" /></label><label>Minimum balance<input type="number" min="0" step="0.01" value={filters.min_balance} onChange={(event) => setFilters({ ...filters, min_balance: event.target.value })} /></label><label>Maximum balance<input type="number" min="0" step="0.01" value={filters.max_balance} onChange={(event) => setFilters({ ...filters, max_balance: event.target.value })} /></label><label>Overdue age (days)<input type="number" min="0" step="1" value={filters.overdue_days} onChange={(event) => setFilters({ ...filters, overdue_days: event.target.value })} /></label></>}
+            {canManagePortfolio && <><label>Agent name<input value={filters.agent_name} onChange={(event) => setFilters({ ...filters, agent_name: event.target.value })} /></label><label>Agent number<input value={filters.agent_number} onChange={(event) => setFilters({ ...filters, agent_number: event.target.value })} /></label><label>Primary phone<input value={filters.primary_phone} onChange={(event) => setFilters({ ...filters, primary_phone: event.target.value })} /></label><label>Business name<input value={filters.business_name} onChange={(event) => setFilters({ ...filters, business_name: event.target.value })} /></label><label>Location<input value={filters.location} onChange={(event) => setFilters({ ...filters, location: event.target.value })} /></label><label>Store number<input value={filters.store_number} onChange={(event) => setFilters({ ...filters, store_number: event.target.value })} /></label><label>Collector<select value={filters.collector_id} onChange={(event) => setFilters({ ...filters, collector_id: event.target.value })}><option value="">All collectors</option>{collectors.map((collector) => <option key={collector.id} value={collector.id}>{collector.full_name} ({collector.active_accounts} active)</option>)}</select></label><label>Max collector load<input type="number" min="0" step="1" value={filters.collector_capacity} onChange={(event) => setFilters({ ...filters, collector_capacity: event.target.value })} placeholder="Active accounts" /></label><label>Minimum balance<input type="number" min="0" step="0.01" value={filters.min_balance} onChange={(event) => setFilters({ ...filters, min_balance: event.target.value })} /></label><label>Maximum balance<input type="number" min="0" step="0.01" value={filters.max_balance} onChange={(event) => setFilters({ ...filters, max_balance: event.target.value })} /></label><label>Overdue age (days)<input type="number" min="0" step="1" value={filters.overdue_days} onChange={(event) => setFilters({ ...filters, overdue_days: event.target.value })} /></label></>}
             <button type="submit" className="leave-secondary-button">Apply filters</button>
-            <button type="button" className="leave-text-button" onClick={() => { const cleared = { q: '', agent_name: '', agent_number: '', business_name: '', status: '', location: '', store_number: '', min_balance: '', max_balance: '', overdue_days: '', collector_id: '', collector_capacity: '' }; setFilters(cleared); setAppliedFilters(''); }}>Clear</button>
+            <button type="button" className="leave-text-button" onClick={() => { const cleared = { q: '', agent_name: '', agent_number: '', primary_phone: '', business_name: '', status: '', location: '', store_number: '', min_balance: '', max_balance: '', overdue_days: '', collector_id: '', collector_capacity: '' }; setFilters(cleared); setAppliedFilters(''); }}>Clear</button>
           </form>
 
           <div className="sales-visit-table-wrap debt-portfolio-table-wrap">
@@ -1103,7 +1215,7 @@ export default function DebtCollectionPage({ compact = false }) {
                       <td className="debt-portfolio-identity">
                         <strong>{item.agent_name || 'Name unavailable'}{item.is_duplicate && <span className="debt-duplicate-badge">Duplicate</span>}</strong>
                         <small>{item.business_name || 'Business not provided'}</small>
-                        {item.agent_number ? <a className="debt-client-phone" href={`tel:${item.agent_number}`}>{item.agent_number}</a> : <small>No phone recorded</small>}
+                        {(item.primary_phone || item.agent_msisdn || item.agent_number) ? <a className="debt-client-phone" href={`tel:${item.primary_phone || item.agent_msisdn || item.agent_number}`}>{item.primary_phone || item.agent_msisdn || item.agent_number}</a> : <small>No phone recorded</small>}
                       </td>
                       <td>{item.store_number || '-'}</td>
                       <td>{formatMoney(item.loan_amount)}</td>
@@ -1115,16 +1227,16 @@ export default function DebtCollectionPage({ compact = false }) {
                       <td className="debt-last-contact" title={item.last_contact || 'No contact recorded'}>{item.last_contact ? formatTableDate(item.last_contact) : 'No contact'}</td>
                       <td className="debt-action-cell debt-portfolio-actions">
                         <button type="button" className="leave-secondary-button debt-view-activity-button" onClick={() => toggleCalls(item.id)}>View</button>
-                        {!archiveView && canManage && <button type="button" className="leave-primary-button debt-log-call" onClick={() => setLogInteractionLoan(item)}>Log call</button>}
+                        {!archiveView && canSendReminders && Number(item.outstanding_amount ?? item.loan_balance) > 0 && <button type="button" className="leave-secondary-button debt-send-reminder-button" onClick={() => openReminderComposer([item.id])}>SMS reminder</button>}
+                        {!archiveView && canManagePortfolio && <button type="button" className="leave-primary-button debt-log-call" onClick={() => setLogInteractionLoan(item)}>Log call</button>}
                         {!archiveView && canEditRecords && <button type="button" className="leave-secondary-button debt-edit-row-button" onClick={() => {
                           setSelectedLoans([item.id]);
                           openSelectedRecord('edit', item);
                         }}>Edit</button>}
-                        {!archiveView && canManage && <button type="button" className="leave-text-button debt-delete-row-button" onClick={() => deleteLoanRecord(item)}>Delete</button>}
-                        {!archiveView && canManage && item.is_duplicate && !canPermanentlyDelete && <button type="button" className="leave-text-button debt-permanent-delete-button" onClick={() => permanentlyDeleteLoanRecord(item)}>Delete duplicate permanently</button>}
+                        {!archiveView && canManagePortfolio && <button type="button" className="leave-text-button debt-delete-row-button" onClick={() => deleteLoanRecord(item)}>Archive</button>}
                         {!archiveView && canPermanentlyDelete && <button type="button" className="leave-text-button debt-permanent-delete-button" onClick={() => permanentlyDeleteLoanRecord(item)}>Delete permanently</button>}
                         {!archiveView && canPermanentlyDelete && <button type="button" className="leave-text-button debt-permanent-delete-button" onClick={() => permanentlyDeleteClient(item)}>Delete client</button>}
-                        {archiveView && canManage && <button type="button" className="leave-text-button debt-restore-row-button" onClick={() => restoreLoan(item)} disabled={archiving}>Restore</button>}
+                        {archiveView && canManagePortfolio && <button type="button" className="leave-text-button debt-restore-row-button" onClick={() => restoreLoan(item)} disabled={archiving}>Restore</button>}
                       </td>
                     </tr>
                     {openCalls === item.id && createPortal(
@@ -1147,12 +1259,12 @@ export default function DebtCollectionPage({ compact = false }) {
                           <div className="debt-activity-panel">
                         <DebtEntryDetails record={item} />
                         {canEditRecords && <div className="debt-record-editors">
-                          <form onSubmit={(event) => saveDebtorDetails(event, item)}><strong>Edit debtor</strong><label>First name<input required value={(debtorEdits[item.debtor_id] || item).first_name || ''} onChange={(event) => updateDebtorEdit(item, 'first_name', event.target.value)} /></label><label>Other names<input value={(debtorEdits[item.debtor_id] || item).other_names || ''} onChange={(event) => updateDebtorEdit(item, 'other_names', event.target.value)} /></label><label>Agent phone<input required value={(debtorEdits[item.debtor_id] || item).agent_number || ''} onChange={(event) => updateDebtorEdit(item, 'agent_number', event.target.value)} /></label><label>Owner phone<input value={(debtorEdits[item.debtor_id] || item).owner_msisdn || ''} onChange={(event) => updateDebtorEdit(item, 'owner_msisdn', event.target.value)} /></label><label>Operator phone<input value={(debtorEdits[item.debtor_id] || item).operator_msisdn || ''} onChange={(event) => updateDebtorEdit(item, 'operator_msisdn', event.target.value)} /></label><label>Agent identifier<input required value={(debtorEdits[item.debtor_id] || item).agent_no || ''} onChange={(event) => updateDebtorEdit(item, 'agent_no', event.target.value)} /></label><label>Store number<input value={(debtorEdits[item.debtor_id] || item).store_number || ''} onChange={(event) => updateDebtorEdit(item, 'store_number', event.target.value)} /></label><label>Business name<input required value={(debtorEdits[item.debtor_id] || item).business_name || ''} onChange={(event) => updateDebtorEdit(item, 'business_name', event.target.value)} /></label><label>Location<input value={(debtorEdits[item.debtor_id] || item).business_location || ''} onChange={(event) => updateDebtorEdit(item, 'business_location', event.target.value)} /></label><div className="debt-edit-action"><button className="leave-secondary-button" type="submit">Save debtor</button></div></form>
+                          <form onSubmit={(event) => saveDebtorDetails(event, item)}><strong>Edit debtor</strong><label>First name<input required value={(debtorEdits[item.debtor_id] || item).first_name || ''} onChange={(event) => updateDebtorEdit(item, 'first_name', event.target.value)} /></label><label>Other names<input value={(debtorEdits[item.debtor_id] || item).other_names || ''} onChange={(event) => updateDebtorEdit(item, 'other_names', event.target.value)} /></label><label>Agent phone<input required value={(debtorEdits[item.debtor_id] || item).primary_phone || (debtorEdits[item.debtor_id] || item).agent_msisdn || (debtorEdits[item.debtor_id] || item).agent_number || ''} onChange={(event) => updateDebtorEdit(item, 'primary_phone', event.target.value)} /></label><label>Owner phone<input value={(debtorEdits[item.debtor_id] || item).owner_msisdn || ''} onChange={(event) => updateDebtorEdit(item, 'owner_msisdn', event.target.value)} /></label><label>Operator phone<input value={(debtorEdits[item.debtor_id] || item).operator_msisdn || ''} onChange={(event) => updateDebtorEdit(item, 'operator_msisdn', event.target.value)} /></label><label>Agent number<input required value={(debtorEdits[item.debtor_id] || item).agent_no || (debtorEdits[item.debtor_id] || item).agent_number || ''} onChange={(event) => updateDebtorEdit(item, 'agent_number', event.target.value)} /></label><label>Store number<input value={(debtorEdits[item.debtor_id] || item).store_number || ''} onChange={(event) => updateDebtorEdit(item, 'store_number', event.target.value)} /></label><label>Business name<input required value={(debtorEdits[item.debtor_id] || item).business_name || ''} onChange={(event) => updateDebtorEdit(item, 'business_name', event.target.value)} /></label><label>Location<input value={(debtorEdits[item.debtor_id] || item).business_location || ''} onChange={(event) => updateDebtorEdit(item, 'business_location', event.target.value)} /></label><div className="debt-edit-action"><button className="leave-secondary-button" type="submit">Save debtor</button></div></form>
                           <form onSubmit={(event) => saveLoanDetails(event, item)}><strong>Edit loan terms</strong><label>Original loan amount<input type="number" min="0.01" step="0.01" required value={loanEdits[item.id]?.loan_amount ?? item.loan_amount} onChange={(event) => setLoanEdits((current) => ({ ...current, [item.id]: { ...current[item.id], loan_amount: event.target.value } }))} /></label><label>Disbursed date<input type="date" required value={loanEdits[item.id]?.loan_date ?? item.loan_date} onChange={(event) => setLoanEdits((current) => ({ ...current, [item.id]: { ...current[item.id], loan_date: event.target.value } }))} /></label><label>Last interest calculation<input type="date" value={loanEdits[item.id]?.last_interest_calc_date ?? item.last_interest_calc_date ?? ''} onChange={(event) => setLoanEdits((current) => ({ ...current, [item.id]: { ...current[item.id], last_interest_calc_date: event.target.value || null } }))} /></label><label>Loan status<select value={loanEdits[item.id]?.status ?? item.status} onChange={(event) => setLoanEdits((current) => ({ ...current, [item.id]: { ...current[item.id], status: event.target.value } }))}>{Object.entries(statusLabels).filter(([value]) => value !== 'written_off').map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label><div className="debt-edit-action"><button className="leave-secondary-button" type="submit">Save loan</button></div></form>
                         </div>}
-                        {canManage && <form className="debt-call-form" onSubmit={(event) => submitCall(event, item.id)}>
+                        {canManagePortfolio && <form className="debt-call-form" onSubmit={(event) => submitCall(event, item.id)}>
                           <label>Call outcome<select required value={callDrafts[item.id]?.outcome || ''} onChange={(event) => updateCallDraft(item.id, 'outcome', event.target.value)}><option value="">Select outcome</option>{outcomes.map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label>
-                          {callDrafts[item.id]?.outcome === 'promise_to_pay' && <><label>Promise date<input type="date" required value={callDrafts[item.id]?.promised_date || ''} onChange={(event) => updateCallDraft(item.id, 'promised_date', event.target.value)} /></label><label>Promise time<input type="time" required value={callDrafts[item.id]?.promised_time || ''} onChange={(event) => updateCallDraft(item.id, 'promised_time', event.target.value)} /></label><label>Promised amount<input type="number" min="0" step="0.01" value={callDrafts[item.id]?.promised_amount || ''} onChange={(event) => updateCallDraft(item.id, 'promised_amount', event.target.value)} /></label></>}
+                          {callDrafts[item.id]?.outcome === 'promise_to_pay' && <><label>Promise date<input type="date" required value={callDrafts[item.id]?.promised_date || ''} onChange={(event) => updateCallDraft(item.id, 'promised_date', event.target.value)} /></label><label>Promise time<input type="time" required value={callDrafts[item.id]?.promised_time || ''} onChange={(event) => updateCallDraft(item.id, 'promised_time', event.target.value)} /></label><label>Promised amount<input type="number" min="0.01" step="0.01" required value={callDrafts[item.id]?.promised_amount || ''} onChange={(event) => updateCallDraft(item.id, 'promised_amount', event.target.value)} /></label></>}
                           {callDrafts[item.id]?.outcome === 'callback_requested' && <><label>Callback date<input type="date" required value={callDrafts[item.id]?.callback_date || ''} onChange={(event) => updateCallDraft(item.id, 'callback_date', event.target.value)} /></label><label>Callback time<input type="time" required value={callDrafts[item.id]?.callback_time || ''} onChange={(event) => updateCallDraft(item.id, 'callback_time', event.target.value)} /></label></>}
                           {callDrafts[item.id]?.outcome === 'partial_payment' && <><label>Amount paid<input type="number" min="0.01" step="0.01" required value={callDrafts[item.id]?.amount_paid || ''} onChange={(event) => updateCallDraft(item.id, 'amount_paid', event.target.value)} /></label><label>Next payment date<input type="date" required value={callDrafts[item.id]?.promised_date || ''} onChange={(event) => updateCallDraft(item.id, 'promised_date', event.target.value)} /></label><label>Next payment time<input type="time" required value={callDrafts[item.id]?.promised_time || ''} onChange={(event) => updateCallDraft(item.id, 'promised_time', event.target.value)} /></label><label>Agreed next payment amount<input type="number" min="0.01" step="0.01" value={callDrafts[item.id]?.promised_amount || ''} onChange={(event) => updateCallDraft(item.id, 'promised_amount', event.target.value)} /></label></>}
                           <label className="debt-notes-field">Interaction notes<textarea rows="2" value={callDrafts[item.id]?.notes || ''} onChange={(event) => updateCallDraft(item.id, 'notes', event.target.value)} /></label>
@@ -1174,7 +1286,7 @@ export default function DebtCollectionPage({ compact = false }) {
             </table>
           </div>
 
-          {canManage && compact && (
+          {canManagePortfolio && compact && (
             <CollectorInteractionTable
               interactions={analytics?.interactions || []}
               loading={analyticsLoading}
@@ -1193,8 +1305,16 @@ export default function DebtCollectionPage({ compact = false }) {
           loan={logInteractionLoan}
           onClose={() => setLogInteractionLoan(null)}
           onSave={(payload) => saveInteraction(logInteractionLoan.id, payload)}
+          onSendReminder={() => openReminderComposer([logInteractionLoan.id], true)}
+          smsDeliveryRefreshKey={smsDeliveryRefresh}
         />
       )}
+      {reminderLoanIds && <DebtReminderComposer
+        loanIds={reminderLoanIds}
+        loans={records}
+        onClose={() => setReminderLoanIds(null)}
+        onSent={handleReminderCreated}
+      />}
       {distributionOpen && (
         <div className="debt-modal-backdrop" role="presentation" onMouseDown={(event) => {
           if (event.target === event.currentTarget) setDistributionOpen(false);
@@ -1206,18 +1326,26 @@ export default function DebtCollectionPage({ compact = false }) {
             </div>
             <form className="debt-modal-form" onSubmit={assignSelected}>
               <label>Debt collector
-                <select value={collectorId} onChange={(event) => setCollectorId(event.target.value)} required>
-                  <option value="">Choose debt collector</option>
+                <select
+                  multiple
+                  value={collectorIds}
+                  onChange={(event) => setCollectorIds(
+                    Array.from(event.target.selectedOptions, (option) => option.value),
+                  )}
+                  required
+                  aria-label="Select debt collectors"
+                >
                   {allocationCollectors.map((collector) => <option key={collector.id} value={collector.id}>{collector.full_name} · {collector.active_accounts} active</option>)}
                 </select>
               </label>
+              <p>Selected accounts are distributed evenly in round-robin order.</p>
               {selectedHaveAssignments && <label>Reason for reassignment
                 <textarea value={assignmentReason} onChange={(event) => setAssignmentReason(event.target.value)} maxLength="255" required />
               </label>}
               <p>{selectedLoans.length} loan{selectedLoans.length === 1 ? '' : 's'} will be assigned.</p>
               <div className="debt-modal-actions">
                 <button type="button" className="leave-secondary-button" onClick={() => setDistributionOpen(false)}>Cancel</button>
-                <button type="submit" className="leave-primary-button">Assign selected</button>
+                <button type="submit" className="leave-primary-button">Distribute selected</button>
               </div>
             </form>
           </section>
@@ -1283,7 +1411,7 @@ export default function DebtCollectionPage({ compact = false }) {
                 <div><dt>Agent name</dt><dd>{selectedRecord.agent_name || '-'}</dd></div>
                 <div><dt>First name</dt><dd>{selectedRecord.first_name || '-'}</dd></div>
                 <div><dt>Other names</dt><dd>{selectedRecord.other_names || '-'}</dd></div>
-                <div><dt>Agent phone</dt><dd>{selectedRecord.agent_number || '-'}</dd></div>
+                <div><dt>Agent phone</dt><dd>{selectedRecord.primary_phone || selectedRecord.agent_msisdn || selectedRecord.agent_number || '-'}</dd></div>
                 <div><dt>Owner phone</dt><dd>{selectedRecord.owner_msisdn || '-'}</dd></div>
                 <div><dt>Operator phone</dt><dd>{selectedRecord.operator_msisdn || '-'}</dd></div>
                 <div><dt>Agent number</dt><dd>{selectedRecord.agent_no || '-'}</dd></div>
@@ -1313,7 +1441,7 @@ export default function DebtCollectionPage({ compact = false }) {
                   <strong>Client and business details</strong>
                   <label>First name<input required value={(debtorEdits[selectedRecord.debtor_id] || selectedRecord).first_name || ''} onChange={(event) => updateDebtorEdit(selectedRecord, 'first_name', event.target.value)} /></label>
                   <label>Middle and last names<input value={(debtorEdits[selectedRecord.debtor_id] || selectedRecord).other_names || ''} onChange={(event) => updateDebtorEdit(selectedRecord, 'other_names', event.target.value)} /></label>
-                  <label>Agent phone<input required value={(debtorEdits[selectedRecord.debtor_id] || selectedRecord).agent_number || ''} onChange={(event) => updateDebtorEdit(selectedRecord, 'agent_number', event.target.value)} /></label>
+                  <label>Agent phone<input required value={(debtorEdits[selectedRecord.debtor_id] || selectedRecord).primary_phone || (debtorEdits[selectedRecord.debtor_id] || selectedRecord).agent_msisdn || (debtorEdits[selectedRecord.debtor_id] || selectedRecord).agent_number || ''} onChange={(event) => updateDebtorEdit(selectedRecord, 'primary_phone', event.target.value)} /></label>
                   <label>Owner phone<input value={(debtorEdits[selectedRecord.debtor_id] || selectedRecord).owner_msisdn || ''} onChange={(event) => updateDebtorEdit(selectedRecord, 'owner_msisdn', event.target.value)} /></label>
                   <label>Operator phone<input value={(debtorEdits[selectedRecord.debtor_id] || selectedRecord).operator_msisdn || ''} onChange={(event) => updateDebtorEdit(selectedRecord, 'operator_msisdn', event.target.value)} /></label>
                   <label>Agent number<input required value={(debtorEdits[selectedRecord.debtor_id] || selectedRecord).agent_no || ''} onChange={(event) => updateDebtorEdit(selectedRecord, 'agent_no', event.target.value)} /></label>

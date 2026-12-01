@@ -7,8 +7,8 @@ All phone inputs are normalized server-side to Kenyan E.164 format:
 
 ## Administrative users
 
-User listing and summary require an approved HR administrator or superuser.
-Managers are limited to themselves and their direct reports.
+System Administrator privileges are unified under one role. Authorized managers
+can view only their permitted hierarchy.
 
 ```bash
 curl "http://localhost:5000/api/admin/users?status=active&page=1&per_page=25&q=Amina&role=employee&department_id=2" \
@@ -69,10 +69,12 @@ curl -X POST http://localhost:5000/api/leave/requests \
   }'
 ```
 
-## Super admin bootstrap
+## System Administrator bootstrap
 
-The system treats `hr_admin` users as the super-user role when `is_superuser` is `true`.
-Use the helper below to ensure the default super admin exists.
+System Administrator is the unified administrator role. Legacy `hr_admin`,
+`super_admin`, and protected-superuser accounts are normalized to it during the
+role migration. Use the helper below to ensure the default System Administrator
+exists.
 
 ```bash
 cd /home/wycliffe/Desktop/OKOA_FLOAT_LEAVE/backend
@@ -150,7 +152,7 @@ object containing `code` and `message`.
 
 ## Administration
 
-These endpoints require an approved HR administrator or super-admin unless the
+These endpoints require an approved System Administrator unless the
 route is explicitly used by a manager for their permitted scope.
 
 New user forms use one `official_email` field (the older `email` key remains
@@ -169,7 +171,7 @@ field-agent assignment until an authorized manager changes it.
 | GET/POST | `/api/auth/admin/users` | List or create managed users. |
 | PATCH/DELETE | `/api/auth/admin/users/<user_id>` | Edit or remove a managed user. |
 | PATCH | `/api/auth/admin/users/<user_id>/status` | Activate, deactivate, archive, or approve a user. |
-| PATCH | `/api/auth/admin/users/<user_id>/role` | Change a role or super-admin privilege. |
+| PATCH | `/api/auth/admin/users/<user_id>/role` | Change an account role. |
 | GET/POST | `/api/auth/admin/departments` | List or create departments. |
 | PATCH/DELETE | `/api/auth/admin/departments/<department_id>` | Edit or delete a department. |
 | GET/POST | `/api/auth/admin/leave-types` | List or create leave types. |
@@ -190,10 +192,14 @@ field-agent assignment until an authorized manager changes it.
 | GET | `/api/leave/balances` | Read the current user's leave balances. |
 | POST | `/api/leave/requests` | Submit a leave request. Applies notice, service, balance, contact, and handover rules. |
 | GET | `/api/leave/requests` | List the current user's requests. |
-| GET | `/api/leave/requests/history` | Read historical leave requests. |
+| GET | `/api/leave/requests/history` | Read historical leave requests with leave-type names. |
 | GET | `/api/leave/requests/delegations` | List handovers assigned to the current user. |
-| GET | `/api/leave/requests/pending` | Manager/HR approval queue. |
-| GET | `/api/leave/team-calendar` | Manager/HR/super-admin team leave calendar. |
+| GET | `/api/leave/requests/pending` | Manager/System Administrator approval queue. |
+| GET | `/api/leave/team-calendar` | Manager/System Administrator leave calendar. |
+| GET | `/api/leave/handover-users?start_date=YYYY-MM-DD&end_date=YYYY-MM-DD` | List active colleagues without approved leave overlapping the selected dates. |
+| GET | `/api/leave/reports/requests` | Department Manager, General Manager, or System Administrator leave history report, scoped to the viewer. |
+| PATCH | `/api/leave/admin/requests/<request_id>/archive` | Archive or restore a leave history record. |
+| DELETE | `/api/leave/admin/requests/<request_id>` | Permanently delete a leave record; restricted to General Manager/System Administrator. |
 | GET | `/api/leave/requests/<request_id>` | Read one leave request. |
 | POST | `/api/leave/requests/<request_id>/cancel` | Cancel an eligible request. |
 | POST | `/api/leave/requests/<request_id>/approve` | Approve a request. |
@@ -226,73 +232,87 @@ and duty requirements.
 | GET | `/api/debt-collection/summary` | Scoped portfolio totals and access capabilities. |
 | GET | `/api/debt-collection/loans` | Scoped searchable loan portfolio. |
 | POST | `/api/debt-collection/debtors` | Create debtor data; team leader or manager. |
-| PATCH/DELETE | `/api/debt-collection/debtors/<debtor_id>` | Update or soft-delete a debtor; managers can manage the full portfolio, team leaders are limited to unassigned or team-owned accounts. |
-| DELETE | `/api/debt-collection/debtors/<debtor_id>/permanent` | Permanently delete a client and its debt-collection records; super admins and general managers only. |
+| PATCH/DELETE | `/api/debt-collection/debtors/<debtor_id>` | Update or archive a debtor; managers can manage the full portfolio, team leaders are limited to unassigned or team-owned accounts. |
+| POST | `/api/debt-collection/debtors/<debtor_id>/restore` | Restore an archived debtor and its archived loans. |
+| DELETE | `/api/debt-collection/debtors/<debtor_id>/permanent` | Permanently delete a client and its debt-collection records; System Administrators and General Managers only. |
 | POST | `/api/debt-collection/loans` | Create loans; team leader or manager. |
-| PATCH/DELETE | `/api/debt-collection/loans/<loan_id>` | Update or soft-delete a loan; team leaders are limited to unassigned or team-owned accounts. |
-| DELETE | `/api/debt-collection/loans/<loan_id>/permanent` | Permanently delete a loan; super admins and general managers may delete any loan, while team leaders may delete only flagged duplicates in their team. |
+| PATCH/DELETE | `/api/debt-collection/loans/<loan_id>` | Update or archive a loan; team leaders are limited to unassigned or team-owned accounts. |
+| POST | `/api/debt-collection/loans/<loan_id>/archive` and `/restore` | Archive or restore an account without removing its financial and collection history. |
+| DELETE | `/api/debt-collection/loans/<loan_id>/permanent` | Permanently delete a loan; System Administrators and General Managers only. |
 | POST | `/api/debt-collection/loans/<loan_id>/assignments` | Allocate or reassign an account; team leaders are limited to direct reports. |
+| POST | `/api/debt-collection/assignments/distribute` | Round-robin active loans across selected collectors. |
 | POST | `/api/debt-collection/loans/<loan_id>/calls` | Record an interaction on an allocated account. |
 | POST | `/api/debt-collection/loans/<loan_id>/payments` | Record a payment on an allocated account. |
+| GET/POST | `/api/debt-collection/reminder-templates` | List shared message templates or save a template. |
+| DELETE | `/api/debt-collection/reminder-templates/<template_id>` | Delete a template created by the current user; managers can delete any template. |
+| POST | `/api/debt-collection/reminder-preview` | Preview customized SMS messages for 1-500 visible account IDs. |
+| GET/POST | `/api/debt-collection/reminder-campaigns` | List recent campaigns or confirm a send-now/scheduled campaign. |
+| GET/DELETE | `/api/debt-collection/reminder-campaigns/<campaign_id>` | Review recipient delivery status or cancel a scheduled campaign. |
+| POST | `/api/debt-collection/payments/sync` | Idempotently ingest daily repayments using `external_reference`. |
 | GET | `/api/debt-collection/analytics` | Portfolio, collector, recovery, and interaction analysis. |
+| GET | `/api/debt-collection/analytics/portfolio.xlsx` or `.pdf` | Export consolidated portfolio analytics. |
+| GET | `/api/debt-collection/analytics/performance.xlsx` or `.pdf` | Export collector performance reports. |
 | POST | `/api/debt-collection/import` | Import CSV or `.xlsx` portfolio rows; team leaders can import for their allocation list. |
 | GET | `/api/debt-collection/export.csv` | Export permitted portfolio rows as CSV. |
 | GET | `/api/debt-collection/export.xlsx` | Export permitted portfolio rows as Excel. |
+| GET | `/api/debt-collection/import/template.csv` or `.xlsx` | Download the import template. |
 | POST | `/api/debt-collection/loans/<loan_id>/write-off` | Approve and audit a loan write-off; manager only. |
 | GET | `/api/collector/my-portfolio` | Collector's allocated accounts (team scope for team leaders). |
 
 Active loan entries are flagged as duplicates when their client's agent number,
 agent phone number (compared as digits), and business name (case- and
-whitespace-normalized) all match another active entry. Team leaders can
-permanently delete only flagged duplicates within their team. Super admins and
-general managers can permanently delete any loan or client. Permanently
-deleting a loan removes linked payment, assignment, and status-history records
-while retaining call history; permanently deleting a client also removes that
-client's call and follow-up history. A non-PII audit event is retained.
+whitespace-normalized) all match another active entry. Only System
+Administrators and General Managers can permanently delete loans or clients.
+
+Reminder messages support `{{debtor_name}}`, `{{business_name}}`,
+`{{outstanding_balance}}`, `{{loan_id}}`, and `{{agent_number}}`. Campaigns
+target the agent, business-owner, or business-operator phone number. Naive
+`scheduled_at` values are interpreted as Africa/Nairobi time; ISO-8601 values
+with an offset are also accepted. Delivery is queued through the configured SMS
+service, records per-recipient success or failure, and refreshes the account
+balance and selected phone immediately before dispatch.
+Other authorized portfolio managers archive records, retaining financial and
+collection histories. Canonical interaction records are stored in the
+append-only `debt_collection_logs` table; reassignment never changes those logs.
 
 Loan filters include `q`, `business_name`, `location`, `agent_name`,
 `agent_number`, `store_number`, `collector_id`, `collector_name`, and
 `collector_number`, plus status and balance filters. Team leaders can set
 `include_unassigned=true` to include unassigned accounts in their team
-allocation view. CSV exports use this exact header order:
-`first_name, other_names, agent_msisdn, owner_msisdn, operator_msisdn,
-agent_no, store_number, business_name, location, loan_amount, amount_paid,
-loan_balance, loan_date, last_interest_calc_date, no_of_days, days_outstanding,
-status, collector_name, created_at, record_created_at`.
-Imports accept columns in the supplied portfolio format:
-`first_name, other_names, agent_msisdn, owner_msisdn, operator_msisdn, agent_no,
-store_number, business_name, location, loan_amount, loan_balance, amount_paid,
-status, created_at, last_interest_calc_date, no_of_days`.
+allocation view. Exports include canonical and legacy field names for client,
+loan, balance, lifecycle, and collector data. The downloadable CSV and Excel
+templates use canonical names such as `primary_phone`, `agent_number`,
+`registered_business_name`, `principal_amount`, `outstanding_amount`, and
+`disbursement_date`; `loan_id` may be supplied to target a specific loan.
 Header capitalization and spacing are normalized. The legacy `wner_msisdn`
 owner header and `mount_paid` (or `a mount_paid`) are accepted as aliases for
 `owner_msisdn` and `amount_paid`. Common visually truncated variants such as
 `operator_msid`, `amount_p`, and `last_interest_calc_da` are also recognized.
 CSV imports detect comma, semicolon, tab, and pipe delimiters and can skip
 introductory rows before the header. Excel imports search workbook sheets for
-the portfolio header row.
-Imports preserve the supplied `loan_balance` as the current outstanding
-balance, including balances that contain interest and therefore differ from
-`loan_amount - amount_paid`. Numeric legacy `status` values are treated as
-active accounts. Excel date cells and comma-formatted monetary values are
-accepted. If `loan_date` is omitted, import derives it from `created_at` or
-uses today's date. The dashboard provides a downloadable CSV template with
-the required portfolio headers. Call outcomes include
-phone off/unreachable, no answer, negotiation, wrong number, promise to pay,
-callback, full payment, and partial payment. Promises/callbacks require a
-scheduled date and time; partial payments return the revised outstanding
-balance and schedule the next agreed payment.
+the portfolio header row. Imports preserve the supplied `loan_balance` as the
+current outstanding balance, including balances that contain interest and
+therefore differ from `loan_amount - amount_paid`. Numeric legacy `status`
+values are treated as active accounts. Excel date cells and comma-formatted
+monetary values are accepted. If `loan_date` is omitted, import derives it
+from `created_at` or uses today's date. `PROMISE_TO_PAY` requires an amount
+and due date; `CALLBACK_REQUESTED` requires a follow-up datetime. Payment
+records recalculate balances and complete promises only when cumulative
+payments meet the agreed amount by the due date. Expired unpaid promises are
+marked `BROKEN_PROMISE` when collection queues, analytics, or dashboard APIs
+are queried.
 
 ## Sales and Marketing Reports
 
-Employees are scoped to their own reports. Managers, HR, and super-admins can
-view team or organization reports according to their role. Only managers, HR,
-and super-admins can correct an existing report.
+Employees are scoped to their own reports. Managers and System Administrators can
+view team or organization reports according to their role. Only managers and
+System Administrators can correct an existing report.
 
 | Method | Endpoint | Function |
 |---|---|---|
 | POST | `/api/sales/reports` | Create a daily client report. |
 | GET | `/api/sales/reports` | List reports within the viewer's permitted scope. |
-| PATCH | `/api/sales/reports/<report_id>` | Correct a report; manager/HR/super-admin only. |
+| PATCH | `/api/sales/reports/<report_id>` | Correct a report; manager/System Administrator only. |
 | GET | `/api/sales/reports/template` | Download the CSV import template. |
 | GET | `/api/sales/reports/export` | Export permitted legacy reports as CSV. |
 | POST | `/api/sales/reports/import` | Import employee reports from CSV. |
@@ -307,7 +327,7 @@ and super-admins can correct an existing report.
 | GET | `/api/sales/v2/performance/team` | Ranked salesperson performance. |
 | GET | `/api/sales/v2/registrations/team` | Complete, partial, and unstarted team registrations. |
 | GET | `/api/sales/v2/locations` | Team location rankings. |
-| GET | `/api/sales/v2/compliance/org` | Organization compliance for HR/super-admin. |
+| GET | `/api/sales/v2/compliance/org` | Organization compliance for System Administrators. |
 | GET | `/api/sales/v2/registrations/org` | Organization registration totals. |
 | GET | `/api/sales/v2/document-gaps` | Missing document analysis. |
 | GET | `/api/sales/v2/regions` | Organization region rankings. |
@@ -326,10 +346,10 @@ submissions include the category in `customer_type` (`agent` or `sub_agent`),
 category. `registration_status` is derived by the API from all applicable
 checklist fields rather than trusted from the client; incomplete registrations
 are still saved as `INCOMPLETE`.
-| GET | `/api/sales/v2/audit` | Super-admin sales audit information. |
-| GET | `/api/sales/v2/integrity` | Super-admin data integrity checks. |
-| GET | `/api/sales/v2/exports` | Super-admin export inventory or export metadata. |
-| POST | `/api/sales/v2/imports` | Super-admin sales data import. |
+| GET | `/api/sales/v2/audit` | System Administrator sales audit information. |
+| GET | `/api/sales/v2/integrity` | System Administrator data integrity checks. |
+| GET | `/api/sales/v2/exports` | System Administrator export inventory or export metadata. |
+| POST | `/api/sales/v2/imports` | System Administrator sales data import. |
 | GET | `/api/sales/v2/export.csv` | Export V2 reports as CSV using the requested scope and filters. |
 | GET | `/api/sales/v2/export.xlsx` | Export V2 reports as Excel using the requested scope and filters. |
 | POST | `/api/sales/v2/actions/chase` | Chase a selected team report. |
@@ -340,7 +360,7 @@ are still saved as `INCOMPLETE`.
 
 Use `from=YYYY-MM-DD`, `to=YYYY-MM-DD`, `category`, `status`, `agent`,
 `employee_id`, `page`, and `per_page` where supported. Managers should use
-`scope=team`; employees should use `scope=mine`; HR and super-admin analytics
+`scope=team`; employees should use `scope=mine`; System Administrator analytics
 may use organization endpoints.
 
 Example:
@@ -355,10 +375,10 @@ curl "http://localhost:5000/api/sales/v2/performance/team?scope=team&from=2026-0
 Apply migrations `0034_org_tracking`, `0035_simulated_locations`,
 `0036_location_sharing`, and `0037_scheduled_agent_tracking` in order. An active employee has
 one current department assignment and one matching department-role permission.
-Transfers close the previous history row and replace the role in the same
-transaction. Only General Management, HR, or a manager authorized for the
-employee's current department can transfer an employee. Reporting lines follow
-General Manager → HR/Department Manager → Team Leader → Field Agent.
+transfers close the previous history row and replace the role in the same
+transaction. Only General Managers or a manager authorized for the employee's
+current department can transfer an employee. Reporting lines follow
+General Manager → Department Manager → Team Leader → Employee.
 
 | Method | Endpoint | Function |
 |---|---|---|

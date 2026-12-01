@@ -47,21 +47,22 @@ by itself grant portfolio-wide access or management actions. Collectors can
 view and work only loans currently allocated to them. A debt-collection
 Department Manager (organizational role `department_manager` or the explicitly
 assigned `departmental_manager` duty) can manage the department portfolio and
-allocate/reassign accounts. A Group Leader/Team Leader (organizational role
+allocate/reassign accounts. A Team Leader (organizational role
 `team_leader`, or the `group_leader`/`team_leader` duty) can read all active
-debtor and loan entries through the portfolio list, including accounts assigned
-to other teams and unassigned accounts. Their summaries, analytics, follow-ups,
-and individual record access remain limited to their direct-report team. They
-cannot create, import, allocate, edit, archive, or delete records. Department
-Managers and General Managers can perform department-wide portfolio CRUD,
-allocation, and the existing authorized bulk actions. HR administrators
-retain read-only department reporting access; system-administrator write
-access still requires the existing debt-collection permission. Active
-department role assignments and account allocation remain the source of
-scope; assigning the operational department role alone never exposes another
-team's assigned accounts.
+Team Leaders can create and manage records for their direct-report team and
+unassigned accounts, import/export that scoped portfolio, and distribute or
+reshuffle active accounts among their direct reports. Department Managers and
+General Managers can perform department-wide portfolio CRUD, distribution,
+archive, and reporting actions. System Administrators have equivalent
+management access. Permanent deletion of debtors or loans is restricted to
+General Managers and System Administrators; all other roles use archive/restore
+actions, which preserve the financial and collection history. Collectors can
+read and work only loans currently allocated to them. Active department role
+assignments and account allocation remain the source of scope; assigning the
+operational department role alone never exposes another team's assigned
+accounts.
 
-The super-admin employee duty editor accepts `departmental_manager`,
+The System Administrator employee duty editor accepts `departmental_manager`,
 `department_manager`, `group_leader`, `team_leader`, and
 `debt_collector_agent` duty identifiers.
 
@@ -69,20 +70,18 @@ The super-admin employee duty editor accepts `departmental_manager`,
 
 The authenticated organization-assignment response includes
 `effective_organizational_roles`. A Departmental Manager receives the
-additional `team_leader` capability only when their own department has no
-active, approved Group Leader; the stored organizational role and the
-Departmental Manager's existing permissions are unchanged. The check is
-department-specific. When a Group Leader is active, the Departmental Manager
-does not receive this fallback.
+additional `team_leader` capability within their own department, whether or not
+another Team Leader is active; the stored organizational role and the
+Departmental Manager's existing permissions are unchanged.
 
-Department employees retain their reporting links through Group Leader,
-Departmental Manager, and General Manager. If the Group Leader is deactivated,
-the Departmental Manager may cover the Group Leader approval stage for that
+Department employees retain their reporting links through Team Leader,
+Departmental Manager, and General Manager. If a Team Leader is deactivated,
+the Departmental Manager may cover the Team Leader approval stage for that
 department, while the Department Manager and General Manager stages remain
 intact. Reactivating an assigned user continues to validate their reporting
 chain.
 
-Super Admins can update account status from the existing User Directory for
+System Administrators can update account status from the existing User Directory for
 employees, organizational leaders, and other accounts. Status changes apply
 to the existing account; they do not assign organizational or department
 permissions. Deactivated, archived, or deleted accounts cannot sign in, and

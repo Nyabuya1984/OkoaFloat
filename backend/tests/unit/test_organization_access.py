@@ -13,6 +13,7 @@ from app.models import (
     Department,
     DepartmentAssignmentHistory,
     SalesDailyReport,
+    SalesTrackingTerritory,
     User,
     UserRole,
 )
@@ -150,7 +151,7 @@ def test_active_hierarchy_assignments_enforce_system_and_department_limits(sessi
         "Sales and Marketing", "sales", "Field Agent"
     )
     team_leader = _employee("Sales and Marketing", "sales", "Team Leader")
-    other_team_leader = _employee("Sales and Marketing", "sales", "Field Agent")
+    other_team_leader = _employee("Sales and Marketing", "sales", "Team Leader")
     general_manager = _employee("General Management", "sales", "General Manager")
     other_general_manager = _employee("General Management", "sales", "Field Agent")
 
@@ -160,12 +161,11 @@ def test_active_hierarchy_assignments_enforce_system_and_department_limits(sessi
             other_department_manager.department_id,
             "department_manager",
         )
-    with pytest.raises(ValueError, match="already has a Team Leader"):
-        validate_assignment_capacity(
-            other_team_leader.id,
-            other_team_leader.department_id,
-            "team_leader",
-        )
+    validate_assignment_capacity(
+        other_team_leader.id,
+        other_team_leader.department_id,
+        "team_leader",
+    )
     with pytest.raises(ValueError, match="General Manager is already assigned"):
         validate_assignment_capacity(
             other_general_manager.id,
@@ -444,13 +444,13 @@ def test_client_registration_requires_gps_and_location_ping_is_rate_limited(
     )
     assert missing_status.status_code == 400
 
-    sharing_headers = {"Authorization": f"******"}
+    sharing_headers = {"Authorization": f"Bearer {create_access_token(identity=str(agent.id))}"}
     initial_sharing_status = client.get(
         "/api/organization/agent/location-sharing",
         headers=sharing_headers,
     )
     assert initial_sharing_status.status_code == 200
-    assert initial_sharing_status.get_json()["data"]["enabled"] is False
+    assert initial_sharing_status.get_json()["data"]["enabled"] is True
     _active_tracking_policy()
     invalid_sharing_status = client.put(
         "/api/organization/agent/location-sharing",
@@ -512,7 +512,7 @@ def test_active_visit_location_requires_explicit_session_and_stops_cleanly(
     client, session
 ):
     agent = _employee("Sales and Marketing", "sales", "Field Agent")
-    headers = {"Authorization": f"******"}
+    headers = {"Authorization": f"Bearer {create_access_token(identity=str(agent.id))}"}
     ping_payload = {
         "latitude": -1.2864,
         "longitude": 36.8172,
@@ -571,12 +571,26 @@ def test_manager_live_tracking_is_scoped_to_the_reporting_hierarchy(client, sess
     )
     another_agent.manager_id = another_team_leader.id
     _active_tracking_policy()
+    territory = SalesTrackingTerritory(
+        name="Central Nairobi",
+        department_id=agent.department_id,
+        team_leader_id=team_leader.id,
+        boundary={
+            "type": "Polygon",
+            "coordinates": [[[36.7, -1.4], [37.0, -1.4], [37.0, -1.1], [36.7, -1.1], [36.7, -1.4]]],
+        },
+        created_by_id=team_leader.id,
+    )
+    session.add(territory)
+    session.flush()
     session.add(AgentLocation(
         user_id=agent.id,
         department_id=agent.department_id,
+        territory_id=territory.id,
         latitude=-1.2864,
         longitude=36.8172,
         accuracy_meters=8,
+        recorded_at=datetime.utcnow() - timedelta(minutes=1),
     ))
     session.add(AgentLocation(
         user_id=another_agent.id,
@@ -584,6 +598,7 @@ def test_manager_live_tracking_is_scoped_to_the_reporting_hierarchy(client, sess
         latitude=-1.2865,
         longitude=36.8173,
         accuracy_meters=9,
+        recorded_at=datetime.utcnow() - timedelta(minutes=1),
     ))
     session.add(AgentLocationSharing(
         user_id=agent.id,
@@ -593,6 +608,40 @@ def test_manager_live_tracking_is_scoped_to_the_reporting_hierarchy(client, sess
     session.commit()
 
     department_manager_token = create_access_token(identity=str(department_manager.id))
+    agent_token = create_access_token(identity=str(agent.id))
+    permission_update = client.put(
+        "/api/organization/agent/location-permission",
+        headers={"Authorization": f"Bearer {agent_token}"},
+        json={"permission_status": "denied"},
+    )
+    assert permission_update.status_code == 200, permission_update.get_json()
+    sales_live_response = client.get(
+        "/api/tracking/live",
+        headers={"Authorization": f"Bearer {department_manager_token}"},
+    )
+    assert sales_live_response.status_code == 200, sales_live_response.get_json()
+    sales_live_agent = next(
+        row for row in sales_live_response.get_json()["data"]["reps"]
+        if row["rep_id"] == agent.id
+    )
+    assert sales_live_agent["location_permission_status"] == "denied"
+
+    sharing_off = client.put(
+        "/api/organization/agent/location-permission",
+        headers={"Authorization": f"Bearer {agent_token}"},
+        json={"permission_status": "disabled"},
+    )
+    assert sharing_off.status_code == 200, sharing_off.get_json()
+    sales_live_response = client.get(
+        "/api/tracking/live",
+        headers={"Authorization": f"Bearer {department_manager_token}"},
+    )
+    sales_live_agent = next(
+        row for row in sales_live_response.get_json()["data"]["reps"]
+        if row["rep_id"] == agent.id
+    )
+    assert sales_live_agent["location_permission_status"] == "disabled"
+
     response = client.get(
         "/api/manager/agents/live-locations",
         headers={"Authorization": f"Bearer {department_manager_token}"},
@@ -606,15 +655,23 @@ def test_manager_live_tracking_is_scoped_to_the_reporting_hierarchy(client, sess
     agent_status = {row["user_id"]: row for row in locations}
     assert agent_status[agent.id]["sharing_status"] == "on"
     assert agent_status[agent.id]["active_visit"] is True
+    assert agent_status[agent.id]["territory_name"] == "Central Nairobi"
     assert agent_status[another_agent.id]["sharing_status"] == "on"
     assert agent_status[another_agent.id]["active_visit"] is False
     assert all(len(row["trail"]) == 1 for row in locations)
+    team_leader_token = create_access_token(identity=str(team_leader.id))
     trail_response = client.get(
         f"/api/organization/manager/agents/{another_agent.id}/location-trail?hours=24",
-        headers={"Authorization": f"Bearer {team_leader_token}"},
+        headers={"Authorization": f"Bearer {department_manager_token}"},
     )
     assert trail_response.status_code == 200
     assert trail_response.get_json()["data"]["trail"][0]["latitude"] == -1.2865
+    agent_trail_response = client.get(
+        f"/api/organization/manager/agents/{agent.id}/location-trail?hours=24",
+        headers={"Authorization": f"Bearer {department_manager_token}"},
+    )
+    assert agent_trail_response.status_code == 200
+    assert agent_trail_response.get_json()["data"]["trail"][0]["territory_name"] == "Central Nairobi"
     location_stream = client.get(
         "/api/organization/locations/stream",
         headers={"Authorization": f"Bearer {team_leader_token}"},
@@ -624,7 +681,6 @@ def test_manager_live_tracking_is_scoped_to_the_reporting_hierarchy(client, sess
     assert location_stream.mimetype == "text/event-stream"
     assert b"data:" in next(iter(location_stream.response))
     location_stream.close()
-    team_leader_token = create_access_token(identity=str(team_leader.id))
     team_locations = client.get(
         "/api/manager/agents/live-locations",
         headers={"Authorization": f"Bearer {team_leader_token}"},
@@ -641,7 +697,7 @@ def test_manager_live_tracking_is_scoped_to_the_reporting_hierarchy(client, sess
     assert forbidden_other_team_trail.status_code == 403
     range_response = client.get(
         f"/api/organization/manager/agents/{another_agent.id}/location-trail",
-        headers={"Authorization": f"Bearer {team_leader_token}"},
+        headers={"Authorization": f"Bearer {department_manager_token}"},
         query_string={
             "start": (datetime.utcnow() - timedelta(hours=1)).isoformat() + "Z",
             "end": datetime.utcnow().isoformat() + "Z",
@@ -651,7 +707,7 @@ def test_manager_live_tracking_is_scoped_to_the_reporting_hierarchy(client, sess
     assert len(range_response.get_json()["data"]["trail"]) == 1
     invalid_range = client.get(
         f"/api/organization/manager/agents/{another_agent.id}/location-trail",
-        headers={"Authorization": f"Bearer {team_leader_token}"},
+        headers={"Authorization": f"Bearer {department_manager_token}"},
         query_string={
             "start": datetime.utcnow().isoformat() + "Z",
             "end": (datetime.utcnow() - timedelta(minutes=1)).isoformat() + "Z",
@@ -660,7 +716,7 @@ def test_manager_live_tracking_is_scoped_to_the_reporting_hierarchy(client, sess
     assert invalid_range.status_code == 400
     invalid_window = client.get(
         f"/api/organization/manager/agents/{another_agent.id}/location-trail?hours=48",
-        headers={"Authorization": f"Bearer {team_leader_token}"},
+        headers={"Authorization": f"Bearer {department_manager_token}"},
     )
     assert invalid_window.status_code == 400
 
@@ -683,7 +739,7 @@ def test_manager_live_tracking_is_scoped_to_the_reporting_hierarchy(client, sess
 
 
 def test_admin_schedule_and_team_leader_override_control_automatic_tracking(
-    client, admin_token, session
+    client, admin_token, session, monkeypatch
 ):
     department_manager = _employee(
         "Sales and Marketing", "sales", "Department Manager"
@@ -694,13 +750,24 @@ def test_admin_schedule_and_team_leader_override_control_automatic_tracking(
     agent.manager_id = team_leader.id
     session.commit()
 
-    local_now = datetime.now(ZoneInfo("Africa/Nairobi"))
+    class MondayWorkdayDateTime(datetime):
+        @classmethod
+        def utcnow(cls):
+            return datetime(2026, 10, 26, 6, 0)
+
+        @classmethod
+        def now(cls, tz=None):
+            now = datetime(2026, 10, 26, 6, 0, tzinfo=ZoneInfo("UTC"))
+            return now.astimezone(tz) if tz else now.replace(tzinfo=None)
+
+    monkeypatch.setattr("app.api.organization.datetime", MondayWorkdayDateTime)
+    monkeypatch.setattr("app.utils.location_tracking.datetime", MondayWorkdayDateTime)
     schedule = {
         "enabled": True,
         "timezone": "Africa/Nairobi",
-        "days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
-        "start_time": (local_now - timedelta(minutes=10)).strftime("%H:%M"),
-        "end_time": (local_now + timedelta(minutes=10)).strftime("%H:%M"),
+        "days": ["mon", "tue", "wed", "thu", "fri"],
+        "start_time": "08:00",
+        "end_time": "17:00",
     }
     admin_headers = {"Authorization": f"Bearer {admin_token}"}
     saved_schedule = client.put(
@@ -710,6 +777,18 @@ def test_admin_schedule_and_team_leader_override_control_automatic_tracking(
     )
     assert saved_schedule.status_code == 200
     assert saved_schedule.get_json()["data"]["enabled"] is True
+    rejected_weekend_schedule = client.put(
+        "/api/organization/location-tracking/schedule",
+        headers=admin_headers,
+        json={**schedule, "days": [*schedule["days"], "sat"]},
+    )
+    assert rejected_weekend_schedule.status_code == 400
+    rejected_custom_hours = client.put(
+        "/api/organization/location-tracking/schedule",
+        headers=admin_headers,
+        json={**schedule, "start_time": "09:00"},
+    )
+    assert rejected_custom_hours.status_code == 400
 
     agent_token = create_access_token(identity=str(agent.id))
     agent_headers = {"Authorization": f"Bearer {agent_token}"}
@@ -759,12 +838,12 @@ def test_admin_schedule_and_team_leader_override_control_automatic_tracking(
     assert AgentLocationOverride.query.filter_by(
         scope_type="team",
         scope_id=team_leader.id,
-    ).one().expires_at > datetime.utcnow()
+    ).one().expires_at == datetime(2026, 10, 26, 14, 0)
 
     disabled_schedule = client.put(
         "/api/organization/location-tracking/schedule",
         headers=admin_headers,
-        json={**schedule, "enabled": False, "days": []},
+        json={**schedule, "enabled": False},
     )
     assert disabled_schedule.status_code == 200
     assert client.get(
@@ -774,7 +853,62 @@ def test_admin_schedule_and_team_leader_override_control_automatic_tracking(
     assert AgentLocationOverride.query.count() == 0
 
 
-def test_department_manager_group_leader_fallback_is_department_scoped(session):
+def test_team_leader_can_enable_saturday_tracking_until_five_pm(
+    client, session, monkeypatch
+):
+    department_manager = _employee(
+        "Sales and Marketing", "sales", "Department Manager"
+    )
+    team_leader = _employee("Sales and Marketing", "sales", "Team Leader")
+    team_leader.manager_id = department_manager.id
+    agent = _employee("Sales and Marketing", "sales", "Field Agent")
+    agent.manager_id = team_leader.id
+    policy = AgentLocationPolicy(
+        id=1,
+        is_enabled=True,
+        timezone="Africa/Nairobi",
+        days=["mon", "tue", "wed", "thu", "fri"],
+        start_time="08:00",
+        end_time="17:00",
+    )
+    session.add(policy)
+    session.commit()
+
+    class SaturdayDateTime(datetime):
+        @classmethod
+        def utcnow(cls):
+            return datetime(2026, 10, 24, 6, 0)
+
+    monkeypatch.setattr("app.api.organization.datetime", SaturdayDateTime)
+    headers = {
+        "Authorization": f"Bearer {create_access_token(identity=str(team_leader.id))}"
+    }
+
+    enabled = client.put(
+        "/api/organization/location-tracking/control",
+        headers=headers,
+        json={"enabled": True},
+    )
+    assert enabled.status_code == 200
+    assert enabled.get_json()["data"]["enabled"] is True
+    assert enabled.get_json()["data"]["saturday_override_active"] is True
+    override = AgentLocationOverride.query.filter_by(
+        scope_type="team",
+        scope_id=team_leader.id,
+    ).one()
+    assert override.expires_at == datetime(2026, 10, 24, 14, 0)
+
+    disabled = client.put(
+        "/api/organization/location-tracking/control",
+        headers=headers,
+        json={"enabled": False},
+    )
+    assert disabled.status_code == 200
+    assert disabled.get_json()["data"]["enabled"] is False
+    assert disabled.get_json()["data"]["saturday_override_active"] is True
+
+
+def test_department_manager_team_leader_capability_is_department_scoped(session):
     department_manager = _employee(
         "Sales and Marketing", "sales", "Department Manager"
     )
@@ -789,7 +923,7 @@ def test_department_manager_group_leader_fallback_is_department_scoped(session):
 
     assert is_group_leader_substitute(
         department_manager, department_manager.department_id
-    ) is False
+    ) is True
 
     team_leader.is_active = False
     team_leader.account_status = "deactivated"
@@ -804,4 +938,4 @@ def test_department_manager_group_leader_fallback_is_department_scoped(session):
     ]
     assert is_group_leader_substitute(
         other_manager, other_manager.department_id
-    ) is False
+    ) is True

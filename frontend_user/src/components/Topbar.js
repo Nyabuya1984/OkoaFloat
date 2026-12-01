@@ -3,7 +3,19 @@ import { ChevronDown, Menu, Moon, Search, Sun } from 'react-feather';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { accessibleNavSections, getUserDesignation, isSuperAdminUser } from '../navigation';
 
-const Topbar = ({ currentUser, onMenu, onLogout, onOpenProfile, darkMode, onToggleTheme, onToggleSidebar, dashboardLabel }) => {
+const Topbar = ({
+  currentUser,
+  onMenu,
+  onLogout,
+  onOpenProfile,
+  darkMode,
+  onToggleTheme,
+  onToggleSidebar,
+  dashboardLabel,
+  isFieldAgent = false,
+  liveLocationEnabled = true,
+  onToggleLiveLocation,
+}) => {
   const [searchOpen, setSearchOpen] = useState(false);
   const [query, setQuery] = useState('');
   const location = useLocation();
@@ -67,6 +79,17 @@ const Topbar = ({ currentUser, onMenu, onLogout, onOpenProfile, darkMode, onTogg
       <button className="icon-button" onClick={onToggleTheme} aria-label={darkMode ? 'Use light theme' : 'Use dark theme'}>
         {darkMode ? <Sun size={18} /> : <Moon size={18} />}
       </button>
+
+      {isFieldAgent && (
+        <button
+          className={`topbar-location-toggle ${liveLocationEnabled ? 'turn-off' : 'turn-on'}`}
+          type="button"
+          onClick={onToggleLiveLocation}
+          aria-pressed={liveLocationEnabled}
+        >
+          {liveLocationEnabled ? 'Turn Off Live Location' : 'Turn On Live Location'}
+        </button>
+      )}
 
       <button className="topbar-user" type="button" onClick={onOpenProfile} aria-label={`Edit profile for ${currentUser?.name || 'employee'}`}>
         <span className="topbar-avatar">{currentUser?.profile_photo_url ? <img src={currentUser.profile_photo_url} alt="" /> : (currentUser?.name || 'E').charAt(0).toUpperCase()}</span>

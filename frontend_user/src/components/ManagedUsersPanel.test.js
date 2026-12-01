@@ -230,7 +230,7 @@ test('System Administrator can save profile details without organizational assig
       full_name: 'System Administrator',
       email: 'admin@okoa.local',
       phone_number: '+254721143189',
-      department: 'HR',
+      department: 'Administration',
       account_status: 'approved',
       is_active: true,
       is_superuser: true,

@@ -59,7 +59,7 @@ def test_registration_otp_uses_one_official_email_for_confirmation(
     assert verified.status_code == 200
 
 
-def test_login_otp_is_stored_and_single_use(client, session, caplog):
+def test_login_otp_is_stored_and_single_use(client, session, caplog, monkeypatch):
     response = client.post(
         "/api/auth/login",
         json={"phone_number": "+254721143189", "password": "Admin@2026!"},
@@ -81,6 +81,14 @@ def test_login_otp_is_stored_and_single_use(client, session, caplog):
     assert "Expires:" in caplog.text
     assert "=====================================" in caplog.text
 
+    class MissingMFloatRoleTable:
+        def has_table(self, table_name):
+            return table_name != "mfloat_user_roles"
+
+    monkeypatch.setattr(
+        "app.api.auth.inspect", lambda _engine: MissingMFloatRoleTable()
+    )
+    monkeypatch.setitem(client.application.config, "JWT_ACCESS_TOKEN_EXPIRES", True)
     verified = client.post(
         "/api/auth/verify-otp",
         json={"phone_number": "+254721143189", "otp": code},
@@ -169,6 +177,21 @@ def test_password_and_phone_recovery_use_database_otp(client, session):
     )
     assert recovered.status_code == 200
     assert recovered.get_json()["phone_number"] == "+254721143189"
+
+
+def test_password_reset_exposes_code_only_in_debug_mode(client, monkeypatch):
+    monkeypatch.setitem(client.application.config, "TESTING", False)
+    monkeypatch.setitem(client.application.config, "DEBUG", True)
+    monkeypatch.setattr("app.api.auth.send_otp_sms", lambda *_args: (False, "disabled"))
+    monkeypatch.setattr("app.api.auth.send_otp_email", lambda *_args: (False, "disabled"))
+
+    response = client.post(
+        "/api/auth/request-password-reset",
+        json={"phone_number": "+254721143189"},
+    )
+
+    assert response.status_code == 200
+    assert re.fullmatch(r"\d{6}", response.get_json()["development_code"])
 
 
 def test_reset_request_response_does_not_disclose_account_existence(client):

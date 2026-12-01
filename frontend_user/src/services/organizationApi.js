@@ -35,6 +35,10 @@ export const organizationApi = {
   getDepartmentPageConfigurations: () => request('/api/admin/department-pages'),
   getTransferCandidates: () => request('/api/organization/transfer-candidates'),
   getMyAssignment: () => request('/api/organization/assignment/me'),
+  updateUserProfile: (userId, profile) => request(`/api/auth/admin/users/${userId}`, {
+    method: 'PATCH',
+    body: JSON.stringify(profile),
+  }),
   pingLocation: (coordinates, signal, trackingMode = 'scheduled') => request('/api/agent/location', {
     method: 'POST',
     body: JSON.stringify({ ...coordinates, tracking_mode: trackingMode }),
@@ -46,6 +50,14 @@ export const organizationApi = {
     body: JSON.stringify({ action }),
   }),
   getAgentLocationTrackingStatus: () => request('/api/organization/agent/location-sharing'),
+  updateAgentLocationPermissionStatus: (permissionStatus, signal) => request(
+    '/api/organization/agent/location-permission',
+    {
+      method: 'PUT',
+      body: JSON.stringify({ permission_status: permissionStatus }),
+      signal,
+    },
+  ),
   getLocationTrackingSchedule: () => request('/api/organization/location-tracking/schedule'),
   setLocationTrackingSchedule: (schedule) => request('/api/organization/location-tracking/schedule', {
     method: 'PUT',

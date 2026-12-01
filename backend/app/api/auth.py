@@ -22,10 +22,10 @@ from flask_jwt_extended import (
     get_jwt_identity,
     jwt_required,
 )
-from sqlalchemy import and_, or_, select, text, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import and_, func, inspect, or_, select, text, update
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from app.extensions import db, limiter
+from app.extensions import db
 from app.services.otp_email import send_otp_email
 from app.models import (
     AuditLog,
@@ -35,6 +35,8 @@ from app.models import (
     LeaveBalance,
     LeavePolicy,
     LeaveType,
+    LeaveWorkflowSetting,
+    MFloatUserRole,
     OtpChallenge,
     Role,
     User,
@@ -42,7 +44,6 @@ from app.models import (
 )
 from app.utils.phone import normalize_ke_phone
 from app.services.sms import send_otp_sms
-from flask_limiter.util import get_remote_address
 from app.utils.rbac import is_super_admin, is_system_admin, normalize_role
 from app.utils.organization import (
     get_active_assignment,
@@ -53,12 +54,12 @@ from app.utils.organization import (
     update_assignment_role,
     validate_reporting_manager,
 )
+from app.utils.workflow import leave_workflow_settings
 
 
 auth_bp = Blueprint("auth", __name__)
 _revoked_refresh_tokens = set()
 _revoked_admin_access_tokens = set()
-OTP_RESEND_DELAY_SECONDS = 5
 ALLOWED_PHOTO_EXTENSIONS = {"jpg", "jpeg", "png", "gif", "webp"}
 MAX_PHOTO_BYTES = 5 * 1024 * 1024
 
@@ -78,6 +79,15 @@ def _hash_otp(code):
 
 def _user_response_data(user):
     data = user.to_dict()
+    if inspect(db.engine).has_table(MFloatUserRole.__tablename__):
+        data["mfloat_roles"] = [
+            assignment.role
+            for assignment in MFloatUserRole.query.filter_by(
+                user_id=user.id, is_active=True
+            ).all()
+        ]
+    else:
+        data["mfloat_roles"] = []
     assignment = get_active_assignment(user.id)
     if not assignment:
         return data
@@ -131,16 +141,6 @@ def _valid_email(value):
         and not domain.endswith(".")
         and ".." not in domain
     )
-
-
-def _otp_account_rate_limit_key():
-    payload = request.get_json(silent=True) or {}
-    account_key = normalize_ke_phone(payload.get("phone_number"))
-    if not account_key:
-        account_key = _normalize_email(payload.get("email"))
-    secret = str(current_app.config["SECRET_KEY"]).encode("utf-8")
-    digest = hmac.new(secret, account_key.encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"otp-account:{digest}"
 
 
 def _create_otp(user, purpose):
@@ -208,6 +208,12 @@ def _create_otp(user, purpose):
                     user.email,
                     purpose,
                     email_error,
+                )
+            elif not email_sent:
+                current_app.logger.warning(
+                    "OTP email delivery is unavailable because SMTP is not configured "
+                    "(purpose=%s)",
+                    purpose,
                 )
         except Exception:
             current_app.logger.exception(
@@ -277,27 +283,28 @@ def _verify_otp(phone_number, code, purpose, email=None):
     return None, "Invalid OTP"
 
 
-def _resend_allowed(user, purpose):
-    latest = OtpChallenge.query.filter_by(
-        user_id=user.id, purpose=purpose
-    ).order_by(OtpChallenge.created_at.desc()).first()
-    if latest and latest.created_at > datetime.utcnow() - timedelta(seconds=OTP_RESEND_DELAY_SECONDS):
-        return False
-    return True
-
-
 def _session_response(user):
+    access_token_expires = current_app.config.get("JWT_ACCESS_TOKEN_EXPIRES")
+    if not isinstance(access_token_expires, timedelta):
+        current_app.logger.error(
+            "Invalid JWT_ACCESS_TOKEN_EXPIRES value; using the 30-minute default"
+        )
+        access_token_expires = timedelta(minutes=30)
     session_id = secrets.token_urlsafe(32)
     db.session.add(
         AuthSession(
             session_id=session_id,
             user_id=user.id,
-            expires_at=datetime.utcnow() + current_app.config["JWT_ACCESS_TOKEN_EXPIRES"],
+            expires_at=datetime.utcnow() + access_token_expires,
         )
     )
     claims = {**_claims(user), "session_id": session_id}
     return {
-        "access_token": create_access_token(identity=str(user.id), additional_claims=claims),
+        "access_token": create_access_token(
+            identity=str(user.id),
+            additional_claims=claims,
+            expires_delta=access_token_expires,
+        ),
         "refresh_token": create_refresh_token(identity=str(user.id), additional_claims=claims),
         "session_id": session_id,
         "user": _user_response_data(user),
@@ -460,11 +467,7 @@ def _can_create_user(actor, target_role, target_department_name=None):
         == (target_department_name or "").strip().casefold()
     ):
         return True, None
-    if actor_role in {"SYSTEM_ADMIN", "HR_ADMIN"}:
-        if target_role_name == "SUPER_ADMIN":
-            return False, "Only the super admin can create super admin accounts"
-        if actor_role == "HR_ADMIN" and target_role_name in {"SYSTEM_ADMIN", "SUPER_ADMIN"}:
-            return False, "HR administrators can only create employees and managers"
+    if actor_role in {"SYSTEM_ADMIN", "SYSTEM_ADMIN"}:
         return True, None
     if actor_role == "MANAGER":
         if target_role_name != "EMPLOYEE":
@@ -524,8 +527,6 @@ def _phone_login(payload):
 
 @auth_bp.post("/phone-login")
 @auth_bp.post("/login")
-@limiter.limit("3 per 10 minutes", key_func=_otp_account_rate_limit_key)
-@limiter.limit("3 per 10 minutes", key_func=get_remote_address)
 def login():
     return _phone_login(request.get_json(silent=True) or {})
 
@@ -584,12 +585,6 @@ def register():
     if existing_user and existing_user.account_status in ("banned", "deactivated"):
         return _error("This account cannot be registered", status=403)
 
-    if existing_user and not _resend_allowed(existing_user, "registration"):
-        return _error(
-            f"Please wait {OTP_RESEND_DELAY_SECONDS} seconds before requesting another OTP",
-            "TOO_MANY_REQUESTS",
-            429,
-        )
     try:
         user = existing_user or User(
             employee_id=f"EMP-{secrets.token_hex(4).upper()}",
@@ -708,7 +703,7 @@ def _admin_access(actor):
     role = normalize_role(getattr(actor, "role", None))
     assignment = get_active_assignment(actor.id)
     return (
-        role in {"MANAGER", "SYSTEM_ADMIN", "HR_ADMIN", "SUPER_ADMIN"}
+        role in {"MANAGER", "SYSTEM_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}
         or getattr(actor, "is_superuser", False) is True
         or bool(
             assignment
@@ -725,7 +720,7 @@ def _can_manage_target(actor, target):
     if is_super_admin(target) and not is_super_admin(actor):
         return False
     actor_role = normalize_role(getattr(actor, "role", None))
-    if is_super_admin(actor) or actor_role in {"SYSTEM_ADMIN", "HR_ADMIN"}:
+    if is_super_admin(actor) or actor_role in {"SYSTEM_ADMIN", "SYSTEM_ADMIN"}:
         return True
     actor_assignment = get_active_assignment(actor.id)
     if actor_assignment and actor_assignment.organizational_role == "general_manager":
@@ -736,7 +731,7 @@ def _can_manage_target(actor, target):
 
 
 def _protect_super_admin_target(actor, target):
-    """Prevent every non-super-admin from reading or mutating the protected account."""
+    """Prevent non-System Administrators from mutating protected accounts."""
     if is_super_admin(target) and not is_super_admin(actor):
         return _error("Unauthorized action", "FORBIDDEN", 403)
     return None
@@ -967,7 +962,7 @@ def _apply_admin_user_status(actor, target, status):
 def admin_departments():
     actor = db.session.get(User, int(get_jwt_identity()))
     if not _admin_access(actor):
-        return _error("Only HR admin and super admin accounts can view departments", "FORBIDDEN", 403)
+        return _error("Only a System Administrator can view departments", "FORBIDDEN", 403)
     departments = Department.query.order_by(Department.name.asc()).all()
     payload = []
     for dept in departments:
@@ -984,7 +979,7 @@ def admin_departments():
 def create_department():
     actor = db.session.get(User, int(get_jwt_identity()))
     if not is_system_admin(actor):
-        return _error("Only the super admin can create departments", "FORBIDDEN", 403)
+        return _error("Only a System Administrator can create departments", "FORBIDDEN", 403)
     payload = request.get_json(silent=True) or {}
     name = (payload.get("name") or "").strip()
     canonical_name = _canonical_department_name(name, allow_custom=True)
@@ -1005,7 +1000,7 @@ def create_department():
 def update_department(department_id):
     actor = db.session.get(User, int(get_jwt_identity()))
     if not is_system_admin(actor):
-        return _error("Only the super admin can update departments", "FORBIDDEN", 403)
+        return _error("Only a System Administrator can update departments", "FORBIDDEN", 403)
     dept = db.session.get(Department, department_id)
     if not dept:
         return _error("Department not found", "NOT_FOUND", 404)
@@ -1032,7 +1027,7 @@ def update_department(department_id):
 def delete_department(department_id):
     actor = db.session.get(User, int(get_jwt_identity()))
     if not is_system_admin(actor):
-        return _error("Only the super admin can delete departments", "FORBIDDEN", 403)
+        return _error("Only a System Administrator can delete departments", "FORBIDDEN", 403)
     dept = db.session.get(Department, department_id)
     if not dept:
         return _error("Department not found", "NOT_FOUND", 404)
@@ -1048,7 +1043,7 @@ def delete_department(department_id):
 def admin_leave_types():
     actor = db.session.get(User, int(get_jwt_identity()))
     if not is_system_admin(actor):
-        return _error("Only the super admin can manage leave types", "FORBIDDEN", 403)
+        return _error("Only a System Administrator can manage leave types", "FORBIDDEN", 403)
     leave_types = LeaveType.query.order_by(LeaveType.name.asc()).all()
     return jsonify({
         "data": [{
@@ -1068,7 +1063,7 @@ def admin_leave_types():
 def create_leave_type():
     actor = db.session.get(User, int(get_jwt_identity()))
     if not is_system_admin(actor):
-        return _error("Only the super admin can create leave types", "FORBIDDEN", 403)
+        return _error("Only a System Administrator can create leave types", "FORBIDDEN", 403)
     payload = request.get_json(silent=True) or {}
     name = (payload.get("name") or "").strip()
     code = (payload.get("code") or "").strip().upper()
@@ -1101,7 +1096,7 @@ def create_leave_type():
 def update_leave_type(leave_type_id):
     actor = db.session.get(User, int(get_jwt_identity()))
     if not is_system_admin(actor):
-        return _error("Only the super admin can update leave types", "FORBIDDEN", 403)
+        return _error("Only a System Administrator can update leave types", "FORBIDDEN", 403)
     leave_type = db.session.get(LeaveType, leave_type_id)
     if not leave_type:
         return _error("Leave type not found", "NOT_FOUND", 404)
@@ -1148,7 +1143,7 @@ def update_leave_type(leave_type_id):
 def delete_leave_type(leave_type_id):
     actor = db.session.get(User, int(get_jwt_identity()))
     if not is_system_admin(actor):
-        return _error("Only the super admin can delete leave types", "FORBIDDEN", 403)
+        return _error("Only a System Administrator can delete leave types", "FORBIDDEN", 403)
     leave_type = db.session.get(LeaveType, leave_type_id)
     if not leave_type:
         return _error("Leave type not found", "NOT_FOUND", 404)
@@ -1161,38 +1156,77 @@ def delete_leave_type(leave_type_id):
 @jwt_required()
 def admin_workflow_settings():
     actor = db.session.get(User, int(get_jwt_identity()))
-    if not is_system_admin(actor):
-        return _error("Only the super admin can review workflow settings", "FORBIDDEN", 403)
-    default_settings = {
-        "handover_threshold_days": 2,
-        "handover_report_threshold_days": 3,
-        "approval_routing": "manager_then_hr",
-        "hr_verification_required": True,
-        "require_delegate_for_extended_leave": True,
-    }
-    settings = current_app.config.get("WORKFLOW_SETTINGS", default_settings)
-    return jsonify({"data": settings, "error": None})
+    if not actor or not actor.is_currently_active() or actor.account_status != "approved":
+        return _error("Active, approved account required", "FORBIDDEN", 403)
+    return jsonify({"data": leave_workflow_settings(), "error": None})
 
 
 @auth_bp.patch("/admin/workflow-settings")
 @jwt_required()
 def update_admin_workflow_settings():
     actor = db.session.get(User, int(get_jwt_identity()))
-    if not is_system_admin(actor):
-        return _error("Only the super admin can update workflow settings", "FORBIDDEN", 403)
+    assignment = get_active_assignment(actor.id) if actor else None
+    is_general_manager = bool(
+        actor
+        and actor.is_currently_active()
+        and actor.account_status == "approved"
+        and assignment
+        and assignment.organizational_role == "general_manager"
+        and assignment.started_at <= datetime.utcnow()
+    )
+    if not actor or not actor.is_currently_active() or actor.account_status != "approved":
+        return _error("Active, approved account required", "FORBIDDEN", 403)
+    if not is_system_admin(actor) and not is_general_manager:
+        return _error(
+            "Only a System Administrator or General Manager can update leave settings",
+            "FORBIDDEN",
+            403,
+        )
     payload = request.get_json(silent=True) or {}
-    settings = {
-        **current_app.config.get("WORKFLOW_SETTINGS", {
-            "handover_threshold_days": 2,
-            "handover_report_threshold_days": 3,
-            "approval_routing": "manager_then_hr",
-            "hr_verification_required": True,
-            "require_delegate_for_extended_leave": True,
-        }),
-        **payload,
+    allowed_fields = {
+        "handover_threshold_days",
+        "handover_report_threshold_days",
+        "require_delegate_for_extended_leave",
     }
-    current_app.config["WORKFLOW_SETTINGS"] = settings
-    return jsonify({"data": settings, "error": None, "message": "Workflow settings updated"})
+    if not isinstance(payload, dict) or set(payload) - allowed_fields:
+        return _error("Only leave handover settings may be updated")
+    settings = leave_workflow_settings()
+    for field in ("handover_threshold_days", "handover_report_threshold_days"):
+        if field in payload:
+            value = payload[field]
+            if type(value) is not int or not 1 <= value <= 365:
+                return _error(f"{field} must be an integer between 1 and 365")
+            settings[field] = value
+    if "require_delegate_for_extended_leave" in payload:
+        value = payload["require_delegate_for_extended_leave"]
+        if not isinstance(value, bool):
+            return _error("require_delegate_for_extended_leave must be a boolean")
+        settings["require_delegate_for_extended_leave"] = value
+    if settings["handover_report_threshold_days"] < settings["handover_threshold_days"]:
+        return _error(
+            "The handover report threshold cannot be less than the handover threshold"
+        )
+
+    record = db.session.get(LeaveWorkflowSetting, 1)
+    if record is None:
+        record = LeaveWorkflowSetting(id=1)
+        db.session.add(record)
+    record.handover_threshold_days = settings["handover_threshold_days"]
+    record.handover_report_threshold_days = settings["handover_report_threshold_days"]
+    record.require_delegate_for_extended_leave = settings[
+        "require_delegate_for_extended_leave"
+    ]
+    try:
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        current_app.logger.exception("Unable to save leave workflow settings")
+        return _error("Unable to save leave workflow settings", "SETTINGS_SAVE_FAILED", 500)
+    return jsonify({
+        "data": leave_workflow_settings(),
+        "error": None,
+        "message": "Leave workflow settings updated",
+    })
 
 
 @auth_bp.get("/admin/security-events")
@@ -1200,7 +1234,7 @@ def update_admin_workflow_settings():
 def admin_security_events():
     actor = db.session.get(User, int(get_jwt_identity()))
     if not is_system_admin(actor):
-        return _error("Only the super admin can view security events", "FORBIDDEN", 403)
+        return _error("Only a System Administrator can view security events", "FORBIDDEN", 403)
     events = AuditLog.query.filter(
         AuditLog.action.in_(["login_failed", "rate_limit_hit"])
     ).order_by(AuditLog.timestamp.desc()).limit(25).all()
@@ -1224,9 +1258,29 @@ def admin_security_events():
 def admin_users():
     actor = db.session.get(User, int(get_jwt_identity()))
     if not _admin_access(actor):
-        return _error("Only HR admin and super admin accounts can view system users", "FORBIDDEN", 403)
+        return _error("Only authorized managers and System Administrators can view system users", "FORBIDDEN", 403)
     actor_role = normalize_role(getattr(actor, "role", None))
-    query = User.query if is_super_admin(actor) else User.query.filter(User.is_superuser.is_(False), User.role != "SUPER_ADMIN")
+    query = (
+        User.query
+        if is_super_admin(actor)
+        else User.query.filter(
+            User.is_superuser.is_(False),
+            func.upper(User.role).notin_(
+                {
+                    "SYSTEM_ADMIN",
+                    "SYSTEMADMIN",
+                    "SYSTEM_ADMINISTRATOR",
+                    "SUPER_ADMIN",
+                    "SUPERADMIN",
+                    "SUPERUSER",
+                    "SYSTEM_ADMIN",
+                    "SYSTEM_ADMIN",
+                    "SYSTEM_ADMIN",
+                    "ADMIN",
+                }
+            ),
+        )
+    )
     actor_assignment = get_active_assignment(actor.id)
     if actor_assignment and actor_assignment.organizational_role in {
         "department_manager", "team_leader"
@@ -1288,7 +1342,7 @@ def start_admin_user_access(user_id):
         or actor.account_status != "approved"
         or not is_super_admin(actor)
     ):
-        return _error("Only an active super administrator can access user accounts", "FORBIDDEN", 403)
+        return _error("Only an active System Administrator can access user accounts", "FORBIDDEN", 403)
 
     target = db.session.get(User, user_id)
     if target is None or not target.is_currently_active() or target.account_status != "approved":
@@ -1298,7 +1352,7 @@ def start_admin_user_access(user_id):
 
     _record_security_event(
         "admin_user_access_started",
-        "A super administrator started a read-only user account session.",
+        "A System Administrator started a read-only user account session.",
         {"admin_id": actor.id, "user_id": target.id},
     )
     db.session.commit()
@@ -1331,12 +1385,12 @@ def stop_admin_user_access():
         return _error("This session is not accessing another user account", "FORBIDDEN", 403)
     admin = db.session.get(User, admin_id)
     if not admin or not is_super_admin(admin):
-        return _error("The initiating super administrator is no longer authorized", "FORBIDDEN", 403)
+        return _error("The initiating System Administrator is no longer authorized", "FORBIDDEN", 403)
 
     _revoked_admin_access_tokens.add(claims.get("jti"))
     _record_security_event(
         "admin_user_access_ended",
-        "A super administrator ended a read-only user account session.",
+        "A System Administrator ended a read-only user account session.",
         {"admin_id": admin.id, "user_id": int(get_jwt_identity())},
     )
     db.session.commit()
@@ -1361,7 +1415,7 @@ def create_admin_user():
     contact_phone = normalize_ke_phone(payload.get("contact_phone") or phone_number)
     contact_email = email
     password = payload.get("password") or ""
-    if role not in {"EMPLOYEE", "MANAGER", "HR_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}:
+    if role not in {"EMPLOYEE", "MANAGER", "SYSTEM_ADMIN"}:
         return _error("Invalid role selected", "VALIDATION_ERROR", 422)
     if not full_name or not email or not phone_number or len(password) < 8:
         return _error("full_name, official_email, phone_number, and a password of at least 8 characters are required", "VALIDATION_ERROR", 422)
@@ -1518,7 +1572,7 @@ def delete_admin_user(user_id):
         return _error("You cannot delete your own account", "CONFLICT", 409)
     if not is_super_admin(actor):
         return _error(
-            "Only the super administrator can permanently delete users",
+            "Only a System Administrator can permanently delete users",
             "FORBIDDEN",
             403,
         )
@@ -1544,7 +1598,7 @@ def bulk_delete_admin_users():
     if not actor or not actor.is_currently_active() or actor.account_status != "approved":
         return _error("Only an active administrator can bulk delete users", "FORBIDDEN", 403)
     if not is_super_admin(actor):
-        return _error("Only the super administrator can permanently delete users", "FORBIDDEN", 403)
+        return _error("Only a System Administrator can permanently delete users", "FORBIDDEN", 403)
 
     payload = request.get_json(silent=True) or {}
     user_ids = payload.get("user_ids")
@@ -1778,7 +1832,7 @@ def update_admin_user(user_id):
     if is_super_admin(actor):
         if "role" in payload:
             next_role = normalize_role(payload["role"])
-            if next_role not in {"EMPLOYEE", "MANAGER", "HR_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}:
+            if next_role not in {"EMPLOYEE", "MANAGER", "SYSTEM_ADMIN"}:
                 return _error("Invalid role selected", "VALIDATION_ERROR", 422)
             target.role = next_role
         if "is_superuser" in payload:
@@ -1852,7 +1906,7 @@ def update_admin_user_status(user_id):
 def update_admin_user_role(user_id):
     actor = db.session.get(User, int(get_jwt_identity()))
     if not is_system_admin(actor):
-        return _error("Only the super admin can change user roles", "FORBIDDEN", 403)
+        return _error("Only a System Administrator can change user roles", "FORBIDDEN", 403)
     target = db.session.get(User, user_id)
     protected = _protect_super_admin_target(actor, target)
     if protected:
@@ -1862,11 +1916,9 @@ def update_admin_user_role(user_id):
     payload = request.get_json(silent=True) or {}
     role = (payload.get("role") or target.role).strip()
     role = normalize_role(role)
-    if role not in {"EMPLOYEE", "MANAGER", "HR_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}:
+    if role not in {"EMPLOYEE", "MANAGER", "SYSTEM_ADMIN"}:
         return _error("Invalid role selected", "VALIDATION_ERROR", 422)
-    if role == "SUPER_ADMIN" and not is_super_admin(actor):
-        return _error("Unauthorized action", "FORBIDDEN", 403)
-    if role in {"SYSTEM_ADMIN", "HR_ADMIN"} and not payload.get("is_superuser", False):
+    if role == "SYSTEM_ADMIN" and not payload.get("is_superuser", False):
         target.is_superuser = False
     else:
         target.is_superuser = bool(payload.get("is_superuser"))
@@ -1881,7 +1933,7 @@ def update_admin_user_role(user_id):
 def admin_audit():
     actor = db.session.get(User, int(get_jwt_identity()))
     if not _admin_access(actor):
-        return _error("Only HR admin and super admin accounts can view the audit log", "FORBIDDEN", 403)
+        return _error("Only a System Administrator can view the audit log", "FORBIDDEN", 403)
     logs = []
     for entry in db.session.query(AuditLog).order_by(AuditLog.timestamp.desc()).limit(20).all():
         actor_user = db.session.get(User, entry.actor_id) if entry.actor_id else None
@@ -1902,7 +1954,7 @@ def admin_audit():
 def admin_system_health():
     actor = db.session.get(User, int(get_jwt_identity()))
     if not is_system_admin(actor):
-        return _error("Only the super admin can view system health", "FORBIDDEN", 403)
+        return _error("Only a System Administrator can view system health", "FORBIDDEN", 403)
 
     upload_dir = os.path.abspath(os.path.join(current_app.root_path, "..", "uploads"))
     os.makedirs(upload_dir, exist_ok=True)
@@ -1924,20 +1976,17 @@ def admin_system_health():
 
 
 @auth_bp.post("/request-password-reset")
-@limiter.limit("3 per 10 minutes", key_func=_otp_account_rate_limit_key)
-@limiter.limit("3 per 10 minutes", key_func=get_remote_address)
 def request_password_reset():
     payload = request.get_json(silent=True) or {}
     phone_number = normalize_ke_phone(payload.get("phone_number"))
     if not phone_number:
-        return jsonify({
-            "message": _password_reset_message()
-        })
+        return jsonify({"message": _password_reset_message()})
     user = User.query.filter_by(phone_number=phone_number).first()
     if not user or not user.is_currently_active() or user.account_status in ("banned", "deactivated"):
-        return jsonify({
-                "message": _password_reset_message()
-        })
+        response = {"message": _password_reset_message()}
+        if current_app.debug and not current_app.testing and challenge.plaintext_code:
+                response["development_code"] = challenge.plaintext_code
+        return jsonify(response)
     sms_sent = False
     try:
         challenge, sms_sent, email_sent = _create_otp(user, "reset")
@@ -1992,12 +2041,6 @@ def request_phone_recovery():
     user = _account_for_email(email)
     if not user or not user.is_active or user.account_status in ("banned", "deactivated"):
         return jsonify({"message": _otp_generated_message("recovery", sms_sent=False)})
-    if not _resend_allowed(user, "account_recovery"):
-        return _error(
-            f"Please wait {OTP_RESEND_DELAY_SECONDS} seconds before requesting another OTP",
-            "TOO_MANY_REQUESTS",
-            429,
-        )
     sms_sent = False
     try:
         challenge, sms_sent, email_sent = _create_otp(user, "account_recovery")
@@ -2050,7 +2093,7 @@ def approve_account(user_id):
     if not actor or actor.account_status != "approved":
         return _error("Manager or administrator approval is required", "FORBIDDEN", 403)
     actor_role = normalize_role(getattr(actor, "role", None))
-    if actor_role not in {"MANAGER", "SYSTEM_ADMIN", "HR_ADMIN"} and not is_super_admin(actor):
+    if actor_role not in {"MANAGER", "SYSTEM_ADMIN", "SYSTEM_ADMIN"} and not is_super_admin(actor):
         return _error("Manager or administrator approval is required", "FORBIDDEN", 403)
     user = db.session.get(User, user_id)
     protected = _protect_super_admin_target(actor, user)
@@ -2102,7 +2145,7 @@ def deactivate_account(user_id):
     if not actor or actor.account_status != "approved":
         return _error("Manager or administrator access is required", "FORBIDDEN", 403)
     actor_role = normalize_role(getattr(actor, "role", None))
-    if actor_role not in {"MANAGER", "SYSTEM_ADMIN", "HR_ADMIN"} and not is_super_admin(actor):
+    if actor_role not in {"MANAGER", "SYSTEM_ADMIN", "SYSTEM_ADMIN"} and not is_super_admin(actor):
         return _error("Manager or administrator access is required", "FORBIDDEN", 403)
     user = db.session.get(User, user_id)
     protected = _protect_super_admin_target(actor, user)
@@ -2123,7 +2166,7 @@ def ban_account(user_id):
     if not actor or actor.account_status != "approved":
         return _error("Manager or administrator access is required", "FORBIDDEN", 403)
     actor_role = normalize_role(getattr(actor, "role", None))
-    if actor_role not in {"MANAGER", "SYSTEM_ADMIN", "HR_ADMIN"} and not is_super_admin(actor):
+    if actor_role not in {"MANAGER", "SYSTEM_ADMIN", "SYSTEM_ADMIN"} and not is_super_admin(actor):
         return _error("Manager or administrator access is required", "FORBIDDEN", 403)
     user = db.session.get(User, user_id)
     protected = _protect_super_admin_target(actor, user)
@@ -2167,7 +2210,7 @@ def current_user():
     if claims.get("acting_admin_id") is not None:
         user_data["acting_as"] = {
             "id": claims["acting_admin_id"],
-            "name": claims.get("acting_admin_name", "Super Administrator"),
+            "name": claims.get("acting_admin_name", "System Administrator"),
         }
     response = jsonify({"user": user_data})
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"

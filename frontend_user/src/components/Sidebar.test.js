@@ -44,7 +44,7 @@ beforeEach(() => {
     { id: 1, name: 'Sales & Marketing', pages: ['sales-reports', 'organization-live'] },
     { id: 2, name: 'Debt Collection', pages: ['debt-collection'] },
     { id: 3, name: 'Customer Care', pages: ['customer-care-logs'] },
-    { id: 4, name: 'People & Culture', pages: ['hr-module', 'hr-verification'] },
+    { id: 4, name: 'People & Culture', pages: ['', ''] },
   ]);
 });
 
@@ -67,15 +67,18 @@ test('General Manager sidebar lists live departments before Users and omits Sett
     'Debt Collection+',
     'Customer Care+',
     'People & Culture+',
+    'Live Tracking+',
     'Users−',
+    'Communications+',
   ]);
   expect(container.textContent).not.toContain('Settings');
 
   await act(async () => groupButtons[1].click());
   expect(container.querySelector('a[href="/dashboard/reports/sales"]')).not.toBeNull();
-  expect(container.querySelector('a[href="/dashboard/organization/live"]')).not.toBeNull();
+  expect(container.querySelector('a[href="/dashboard/organization/live"]')).toBeNull();
   expect(container.textContent).toContain('Sales & Marketing Performance');
   expect(container.textContent).not.toContain('Add Client');
+  expect(container.querySelector('a[href="/dashboard/sales/telesales"]')).not.toBeNull();
 
   await act(async () => groupButtons[2].click());
   expect(container.querySelector('a[href="/dashboard/debt-collection"]')).not.toBeNull();
@@ -83,9 +86,77 @@ test('General Manager sidebar lists live departments before Users and omits Sett
   await act(async () => groupButtons[4].click());
   expect(container.textContent).toContain('No department pages are configured.');
   await act(async () => groupButtons[5].click());
+  expect(container.querySelector('a[href="/dashboard/organization/live"]')).not.toBeNull();
+  expect(container.querySelector('a[href="/dashboard/sales/live-tracking"]')).toBeNull();
+  await act(async () => groupButtons[6].click());
   expect(container.querySelector('a[href="/dashboard/employees"]')).not.toBeNull();
   expect(container.querySelector('a[href="/dashboard/organization/live"]')).toBeNull();
   expect(container.textContent).toContain('Executive Overview');
+  await act(async () => groupButtons[7].click());
+  expect(container.querySelector('a[href="/dashboard/internal-memos"]')).not.toBeNull();
+  await act(async () => root.unmount());
+});
+
+test('sales representatives do not get manager live-tracking menus from configured pages', async () => {
+  const { container, root } = await mountSidebar({
+    role: 'employee',
+    department_pages: ['organization-live', 'sales-live-tracking'],
+    active_assignment: {
+      organizational_role: 'field_agent',
+      department_name: 'Sales & Marketing',
+      department_role: 'sales',
+      department_pages: ['organization-live', 'sales-live-tracking'],
+    },
+  });
+
+  expect(container.querySelector('a[href="/dashboard/organization/live"]')).toBeNull();
+  expect(container.querySelector('a[href="/dashboard/sales/live-tracking"]')).toBeNull();
+  expect(container.textContent).not.toContain('Live Tracking');
+
+  await act(async () => root.unmount());
+});
+
+test('sales representatives get separate Add Client, Sales reports, and Telesales sidebar links', async () => {
+  const { container, root } = await mountSidebar({
+    role: 'employee',
+    department_pages: ['sales-reports'],
+    active_assignment: {
+      organizational_role: 'field_agent',
+      department_role: 'sales',
+      department_name: 'Sales & Marketing',
+    },
+  });
+
+  const salesGroup = [...container.querySelectorAll('button.sidebar-group-toggle')]
+    .find((button) => button.textContent.includes('Sales & Marketing'));
+  await act(async () => salesGroup.click());
+
+  expect(container.querySelector('a[href="/dashboard/reports/sales/add-client"]')?.textContent).toContain('Add Client');
+  expect(container.querySelector('a[href="/dashboard/reports/sales"]')?.textContent).toContain('Sales reports');
+  expect(container.querySelector('a[href="/dashboard/sales/telesales"]')?.textContent).toContain('Telesales');
+
+  await act(async () => root.unmount());
+});
+
+test('team leaders get the combined tracking page even when department page settings omit it', async () => {
+  const { container, root } = await mountSidebar({
+    role: 'employee',
+    department_pages: ['sales-reports'],
+    dashboard_features: { sales_reports: false },
+    active_assignment: {
+      organizational_role: 'team_leader',
+      department_name: 'Sales & Marketing',
+      department_pages: ['sales-reports'],
+    },
+  });
+
+  const trackingGroup = [...container.querySelectorAll('button.sidebar-group-toggle')]
+    .find((button) => button.textContent.includes('Live Tracking'));
+  expect(trackingGroup).not.toBeNull();
+  await act(async () => trackingGroup.click());
+  expect(container.querySelector('a[href="/dashboard/organization/live"]')).not.toBeNull();
+  expect(container.querySelector('a[href="/dashboard/sales/live-tracking"]')).toBeNull();
+
   await act(async () => root.unmount());
 });
 
@@ -101,8 +172,10 @@ test('Super Admin sidebar shows its department, users, and settings', async () =
   expect(groupButtons.map((button) => button.textContent.trim())).toEqual([
     'Leave+',
     'Sales & Marketing+',
+    'Live Tracking+',
     'Users−',
     'Settings+',
+    'Communications+',
   ]);
   expect(container.querySelector('a[href="/dashboard/employees"]')).not.toBeNull();
   expect(container.querySelector('a[href="/dashboard/debt-collection"]')).toBeNull();
@@ -112,12 +185,37 @@ test('Super Admin sidebar shows its department, users, and settings', async () =
 
   await act(async () => groupButtons[0].click());
   expect(container.querySelector('a[href="/dashboard/leave/apply"]')).not.toBeNull();
-  expect(container.querySelector('a[href="/dashboard/leave-policies"]')).not.toBeNull();
-  expect(container.querySelector('a[href="/dashboard/leave-balances"]')).not.toBeNull();
 
-  await act(async () => groupButtons[3].click());
+  await act(async () => groupButtons[4].click());
+  expect(container.querySelector('a[href="/dashboard/settings"]')).not.toBeNull();
   expect(container.querySelector('a[href="/dashboard/departments"]')).not.toBeNull();
   expect(container.querySelector('.sidebar-footer .sidebar-logout')).not.toBeNull();
+
+  await act(async () => root.unmount());
+});
+
+test('Sales department managers get a direct Document follow-up sidebar link', async () => {
+  const { container, root } = await mountSidebar({
+    role: 'manager',
+    department_pages: ['sales-reports'],
+    dashboard_features: { sales_reports: true },
+    active_assignment: {
+      organizational_role: 'department_manager',
+      department_name: 'Sales & Marketing',
+      department_role: 'sales',
+      department_pages: ['sales-reports'],
+    },
+  });
+  const salesGroup = [...container.querySelectorAll('button.sidebar-group-toggle')]
+    .find((button) => button.textContent.includes('Sales & Marketing'));
+
+  await act(async () => salesGroup.click());
+
+  const followUpLink = container.querySelector('a[href="/dashboard/reports/sales/document-follow-up"]');
+  expect(followUpLink).not.toBeNull();
+  expect(followUpLink.textContent).toContain('Document follow-up');
+  expect(container.querySelector('a[href="/dashboard/sales/telesales"]')).not.toBeNull();
+  expect(container.querySelector('a[href="/dashboard/reports/sales/add-client"]')).toBeNull();
 
   await act(async () => root.unmount());
 });
@@ -139,7 +237,7 @@ test('department list refreshes after department settings change', async () => {
     active_assignment: { department_name: 'Legal' },
   });
   organizationApi.getDepartmentPageConfigurations.mockResolvedValueOnce([
-    { id: 5, name: 'Legal', pages: ['hr-module'] },
+    { id: 5, name: 'Legal', pages: [''] },
   ]);
 
   await act(async () => {
@@ -155,7 +253,7 @@ test('department list refreshes after department settings change', async () => {
 
 test('super admin department navigation uses the configured page selection', async () => {
   organizationApi.getDepartmentPageConfigurations.mockResolvedValueOnce([
-    { id: 7, name: 'Legal', pages: ['hr-module'] },
+    { id: 7, name: 'Legal', pages: [''] },
   ]);
   const { container, root } = await mountSidebar({
     role: 'super_admin',
@@ -167,7 +265,6 @@ test('super admin department navigation uses the configured page selection', asy
     .find((button) => button.textContent.includes('Legal'));
 
   await act(async () => group.click());
-  expect(container.querySelector('a[href="/dashboard/hr"]')).not.toBeNull();
 
   await act(async () => root.unmount());
 });
@@ -256,6 +353,83 @@ test('system administrator sees only its department pages when role features are
   await act(async () => root.unmount());
 });
 
+test('Customer Care agents see daily tools while managers get a separate reports group', async () => {
+  const departmentPages = [
+    'customer-care-logs',
+    'customer-care-new',
+    'customer-care-customers',
+    'customer-care-follow-ups',
+    'okia-overview',
+    'okia-escalations',
+    'okia-shifts',
+    'okia-shift-coverage',
+    'okia-concerns',
+    'okia-gm-resolution',
+    'okia-gm-attention',
+    'okia-agent-shift-matrix',
+    'okia-concern-report',
+    'okia-escalation-report',
+  ];
+  const { container: agentContainer, root: agentRoot } = await mountSidebar({
+    role: 'employee',
+    department: 'Customer Care',
+    department_pages: departmentPages,
+    active_assignment: {
+      organizational_role: 'field_agent',
+      department_role: 'customer_care',
+      department_name: 'Customer Care',
+      department_pages: departmentPages,
+    },
+    dashboard_features: { customer_care: true },
+  });
+  const agentGroup = Array.from(agentContainer.querySelectorAll('.sidebar-group-toggle'))
+    .find((button) => button.textContent.includes('Customer Care'));
+  await act(async () => agentGroup.click());
+  [
+    '/dashboard/customer-care/logs',
+    '/dashboard/customer-care/new',
+    '/dashboard/customer-care/customers',
+    '/dashboard/customer-care/follow-ups',
+    '/okia/dashboard',
+    '/okia/escalations',
+  ].forEach((path) => expect(agentContainer.querySelector(`a[href="${path}"]`)).not.toBeNull());
+  [
+    '/okia/shifts',
+    '/okia/shifts/coverage',
+    '/okia/concerns',
+    '/okia/reports/gm-resolution',
+    '/okia/reports/concerns',
+  ].forEach((path) => expect(agentContainer.querySelector(`a[href="${path}"]`)).toBeNull());
+  expect(Array.from(agentContainer.querySelectorAll('button.sidebar-group-toggle'))
+    .some((button) => button.textContent.includes('Customer Care Reports'))).toBe(false);
+  await act(async () => agentRoot.unmount());
+
+  const { container: managerContainer, root: managerRoot } = await mountSidebar({
+    role: 'manager',
+    department: 'Customer Care',
+    department_pages: departmentPages,
+    active_assignment: {
+      organizational_role: 'department_manager',
+      department_role: 'customer_care',
+      department_name: 'Customer Care',
+      department_pages: departmentPages,
+    },
+    dashboard_features: { customer_care: true },
+  });
+  const managerGroup = Array.from(managerContainer.querySelectorAll('.sidebar-group-toggle'))
+    .find((button) => button.textContent.includes('Customer Care'));
+  await act(async () => managerGroup.click());
+  expect(managerContainer.querySelector('a[href="/okia/shifts"]')).not.toBeNull();
+  expect(managerContainer.querySelector('a[href="/okia/concerns"]')).not.toBeNull();
+  const reportsGroup = Array.from(managerContainer.querySelectorAll('.sidebar-group-toggle'))
+    .find((button) => button.textContent.includes('Customer Care Reports'));
+  expect(reportsGroup).toBeTruthy();
+  await act(async () => reportsGroup.click());
+  expect(managerContainer.querySelector('a[href="/okia/reports/gm-resolution"]')).not.toBeNull();
+
+  await act(async () => managerRoot.unmount());
+});
+
 test('super admin does not see other departments outside its assignment', async () => {
   organizationApi.getDepartmentPageConfigurations.mockResolvedValue([
     { id: 1, name: 'Sales & Marketing', pages: ['organization-live'] },
@@ -281,9 +455,10 @@ test('super admin does not see other departments outside its assignment', async 
     });
   };
 
-  await expectPages('Sales & Marketing', [
+  await expectPages('Live Tracking', [
     '/dashboard/organization/live',
   ]);
+  expect(container.querySelector('a[href="/dashboard/organization/live"]')).not.toBeNull();
 
   expect(container.querySelector('a[href="/dashboard/debt-collection"]')).toBeNull();
   expect(container.querySelector('a[href="/dashboard/customer-care/logs"]')).toBeNull();
@@ -305,18 +480,29 @@ test('department manager only sees leave and department-specific navigation', as
   const groupButtons = Array.from(container.querySelectorAll('.sidebar-group-toggle'));
   const departmentGroup = groupButtons.find((button) => button.textContent.includes('Sales & Marketing'));
   expect(departmentGroup).not.toBeNull();
-  expect(groupButtons.map((button) => button.textContent.trim())).toEqual(['Leave+', 'Sales & Marketing+']);
+  expect(groupButtons.map((button) => button.textContent.trim())).toEqual([
+    'Leave+',
+    'Sales & Marketing+',
+    'Live Tracking+',
+    'Communications+',
+  ]);
 
   await act(async () => groupButtons[0].click());
   expect(container.querySelector('a[href="/dashboard/leave/approvals"]')).not.toBeNull();
   expect(container.querySelector('a[href="/dashboard/calendar"]')).not.toBeNull();
+  expect(container.querySelector('a[href="/dashboard/leave/reports"]')).not.toBeNull();
 
   await act(async () => departmentGroup.click());
   expect(container.querySelector('a[href="/dashboard/reports/sales"]')).not.toBeNull();
-  expect(container.querySelector('a[href="/dashboard/organization/live"]')).not.toBeNull();
+  expect(container.querySelector('a[href="/dashboard/organization/live"]')).toBeNull();
   expect(container.textContent).toContain('Sales Performance');
   expect(container.querySelector('a[href="/dashboard/debt-collection"]')).toBeNull();
   expect(container.querySelector('a[href="/dashboard/employees"]')).not.toBeNull();
+
+  const trackingGroup = groupButtons.find((button) => button.textContent.includes('Live Tracking'));
+  await act(async () => trackingGroup.click());
+  expect(container.querySelector('a[href="/dashboard/organization/live"]')).not.toBeNull();
+  expect(container.querySelector('a[href="/dashboard/sales/live-tracking"]')).toBeNull();
 
   await act(async () => root.unmount());
 });
@@ -335,7 +521,7 @@ test('employee sidebar shows only the assigned department and no admin settings'
 
   const groups = Array.from(container.querySelectorAll('.sidebar-group-toggle'))
     .map((button) => button.textContent.trim());
-  expect(groups).toEqual(['Leave+', 'Sales & Marketing+']);
+  expect(groups).toEqual(['Leave+', 'Sales & Marketing+', 'Communications+']);
   expect(container.querySelector('a[href="/dashboard/debt-collection"]')).toBeNull();
   expect(container.querySelector('a[href="/dashboard/customer-care/logs"]')).toBeNull();
   expect(container.querySelector('a[href="/dashboard/settings"]')).toBeNull();
@@ -382,8 +568,15 @@ test('system admin sees only its assigned department and retains Settings', asyn
 
   const groups = Array.from(container.querySelectorAll('.sidebar-group-toggle'))
     .map((button) => button.textContent.trim());
-  expect(groups).toEqual(['Leave+', 'Sales & Marketing+', 'Users−', 'Settings+']);
-  await act(async () => container.querySelectorAll('.sidebar-group-toggle')[3].click());
+  expect(groups).toEqual([
+    'Leave+',
+    'Sales & Marketing+',
+    'Live Tracking+',
+    'Users−',
+    'Settings+',
+    'Communications+',
+  ]);
+  await act(async () => container.querySelectorAll('.sidebar-group-toggle')[4].click());
   expect(container.querySelector('a[href="/dashboard/settings"]')).not.toBeNull();
   expect(container.querySelector('a[href="/dashboard/departments"]')).not.toBeNull();
 

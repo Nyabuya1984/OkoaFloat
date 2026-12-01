@@ -17,7 +17,7 @@ from app.utils.rbac import assign_user_role, can
 from app.utils.rbac_seed import load_rbac_policy, seed_rbac
 
 
-ROLES = ("customer_care", "debt_collection", "sales")
+ROLES = ("customer_care", "debt_collection", "office_staff", "sales")
 MATRIX = (
     ("customer_care.calls.read", "customer_care"),
     ("sales_reports.view", "sales"),
@@ -116,6 +116,8 @@ def test_can_denies_permissions_not_in_the_policy(rbac_client):
     _, users, _ = rbac_client
     assert not can(users["sales"], "customer_care.not_a_feature")
     assert not can(users["customer_care"], "unlisted.permission")
+    assert can(users["office_staff"], "leave.apply")
+    assert not can(users["office_staff"], "sales_reports.view")
 
 
 def test_policy_file_encodes_the_exact_role_rules():
@@ -137,6 +139,16 @@ def test_policy_file_encodes_the_exact_role_rules():
             ],
             "deny": [
                 "customer_care.*",
+                "sales.*",
+                "sales_reports.*",
+            ],
+        },
+        "office_staff": {
+            "allow": ["leave.apply"],
+            "deny": [
+                "customer_care.*",
+                "debt_collection.*",
+                "debt_collection.related.*",
                 "sales.*",
                 "sales_reports.*",
             ],

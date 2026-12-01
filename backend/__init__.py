@@ -1,4 +1,4 @@
 """
-PENZI Dating System Backend Package
+OKOA FLOAT Backend Package
 """
 __version__ = '1.0.0'

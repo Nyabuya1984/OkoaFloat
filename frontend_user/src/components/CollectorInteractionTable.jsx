@@ -95,7 +95,7 @@ function InteractionTable({ outcome, interactions, onLogCall, onOpenLoan }) {
                     <td>{formatDateTime(call.created_at)}</td>
                     <td>
                       <strong>{call.debtor_name || 'Unknown debtor'}</strong>
-                      <small>{call.business_name || '—'} · {call.agent_number || '—'}</small>
+                      <small>{call.business_name || '—'} · {call.agent_number || '—'} · {call.primary_phone || '—'}</small>
                     </td>
                     <td>{call.collector_name || '—'}</td>
                     <td className="collector-interaction-notes">{call.notes || '—'}</td>
@@ -122,7 +122,7 @@ function InteractionTable({ outcome, interactions, onLogCall, onOpenLoan }) {
                         <div>
                           <span><strong>Outcome:</strong> {outcome.label}</span>
                           <span><strong>Contacted:</strong> {call.collector_name || '—'} at {formatDateTime(call.created_at)}</span>
-                          <span><strong>Phone:</strong> {call.agent_number || '—'}</span>
+                          <span><strong>Phone:</strong> {call.primary_phone || call.agent_number || '—'}</span>
                           {call.promised_amount != null && <span><strong>Promised amount:</strong> {money(call.promised_amount)}</span>}
                           <span><strong>Loan:</strong> {money(call.loan_amount)} original · {money(call.amount_paid_to_date)} paid · {money(call.loan_balance)} outstanding</span>
                         </div>
@@ -190,6 +190,7 @@ export default function CollectorInteractionTable({
       call.debtor_name,
       call.business_name,
       call.agent_number,
+      call.primary_phone,
       call.collector_name,
       call.notes,
       outcomes.find((outcome) => outcome.id === call.outcome)?.label,
@@ -216,7 +217,7 @@ export default function CollectorInteractionTable({
       ['Contact time', (call) => call.contact_time || ''],
       ['Debtor', (call) => call.debtor_name],
       ['Business', (call) => call.business_name],
-      ['Phone', (call) => call.agent_number],
+      ['Phone', (call) => call.primary_phone || call.agent_number],
       ['Collector', (call) => call.collector_name],
       ['Outcome', (call) => outcomes.find((outcome) => outcome.id === call.outcome)?.label || call.outcome],
       ['Remarks', (call) => call.notes],

@@ -80,12 +80,6 @@ def validate_handover_submission(leave_request, payload):
         size_bytes = attachment.get("size_bytes")
         if mime_type not in {"application/pdf", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"}:
             errors[f"attachments.{index}.mime_type"] = "Attachment must be PDF or DOCX"
-        if size_bytes is not None:
-            try:
-                if int(size_bytes) > 10 * 1024 * 1024:
-                    errors[f"attachments.{index}.size_bytes"] = "Attachment must be 10 MB or less"
-            except (TypeError, ValueError):
-                errors[f"attachments.{index}.size_bytes"] = "Attachment size is invalid"
 
     if not summary and float(getattr(leave_request, "days_requested", 0) or 0) <= 3:
         return errors

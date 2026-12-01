@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { getAuthToken } from '../services/authStorage';
 import { apiUrl, readJsonResponse } from '../services/apiConfig';
 import { organizationApi } from '../services/organizationApi';
+import { departmentRoleFor, departmentRoleLabels } from '../navigation';
 
 const organizationRoleLabels = {
   general_manager: 'General Manager',
@@ -14,14 +15,6 @@ const managerRoleByPosition = {
   department_manager: 'general_manager',
   team_leader: 'department_manager',
   field_agent: 'team_leader',
-};
-
-const departmentRoleFor = (department) => {
-  const normalized = String(department || '').toLowerCase();
-  if (normalized.includes('sales') || normalized.includes('marketing')) return 'sales';
-  if (normalized.includes('debt') || normalized.includes('collection')) return 'debt_collection';
-  if (normalized.includes('care')) return 'customer_care';
-  return '';
 };
 
 const getUserStatus = (user) => {
@@ -44,7 +37,7 @@ const getUserStatus = (user) => {
 const canManageUser = (user, currentUser, isSuperAdmin) => {
   const role = String(currentUser?.role || 'employee').toLowerCase();
   return isSuperAdmin
-    || ['hr_admin', 'system_admin', 'super_admin'].includes(role)
+    || ['SYSTEM_ADMIN', 'system_admin', 'super_admin'].includes(role)
     || user.id === currentUser?.id
     || user.manager_id === currentUser?.id;
 };
@@ -62,11 +55,15 @@ const formatFilterOption = (value) => {
   };
   return labels[value] || value.replace(/_/g, ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
 };
-const formatOrganizationRole = (user) => (
-  organizationRoleLabels[user.organizational_role]
-  || user.job_position_title
-  || formatFilterOption(user.role || 'employee')
-);
+const formatOrganizationRole = (user) => {
+  if (user.organizational_role === 'field_agent') {
+    const departmentRole = user.department_role || user.rbac_role || departmentRoleFor(user.department);
+    if (departmentRoleLabels[departmentRole]) return departmentRoleLabels[departmentRole];
+  }
+  return organizationRoleLabels[user.organizational_role]
+    || user.job_position_title
+    || formatFilterOption(user.role || 'employee');
+};
 const getUserDepartment = (user) => (
   user.organizational_role === 'general_manager'
     ? 'All'
@@ -90,7 +87,7 @@ export default function ManagedUsersPanel({ users, departments = [], currentUser
     editing
     && (
       editing.is_superuser
-      || ['system_admin', 'super_admin'].includes(String(editing.role || '').toLowerCase())
+      || ['system_admin', 'super_admin', 'SYSTEM_ADMIN'].includes(String(editing.role || '').toLowerCase())
     )
   );
   const canCreateEmployee = hasCreateEmployeePermission && !isSystemAdminTarget;
@@ -235,7 +232,7 @@ export default function ManagedUsersPanel({ users, departments = [], currentUser
     const actionLabel = actionLabels[action];
     if (action === 'delete') {
       if (!isSuperAdmin) {
-        onMessage('Only the super administrator can permanently delete users.', 'error');
+        onMessage('Only a System Administrator can permanently delete users.', 'error');
         return;
       }
       const detail = ' This permanently erases the selected accounts and their associated records. This cannot be undone.';
@@ -503,7 +500,7 @@ export default function ManagedUsersPanel({ users, departments = [], currentUser
 
   const remove = async (userId) => {
     if (!isSuperAdmin) {
-      onMessage('Only the super administrator can permanently delete users.', 'error');
+      onMessage('Only a System Administrator can permanently delete users.', 'error');
       return;
     }
     if (!window.confirm('Permanently delete this user and all associated records? This cannot be undone.')) return;
@@ -580,9 +577,7 @@ export default function ManagedUsersPanel({ users, departments = [], currentUser
           <div className="leave-form-row">
             <label>Department role<select value={createForm.department_role} onChange={(event) => setCreateForm({ ...createForm, department_role: event.target.value })} required>
               <option value="">Select department access</option>
-              {departmentRoleFor(createForm.department) === 'sales' && <option value="sales">Sales and Marketing</option>}
-              {departmentRoleFor(createForm.department) === 'debt_collection' && <option value="debt_collection">Debt Collection</option>}
-              {departmentRoleFor(createForm.department) === 'customer_care' && <option value="customer_care">Customer Care</option>}
+              <option value={departmentRoleFor(createForm.department)}>{departmentRoleLabels[departmentRoleFor(createForm.department)]}</option>
             </select></label>
           </div>
         )}
@@ -668,7 +663,7 @@ export default function ManagedUsersPanel({ users, departments = [], currentUser
           </tbody>
         </table>
       </div>
-      {editing && <div className="leave-modal-backdrop employee-edit-backdrop" role="presentation"><div className="leave-modal employee-edit-modal" role="dialog" aria-modal="true" aria-labelledby="employee-edit-title"><div className="leave-modal-heading"><div><p className="leave-kicker">TEAM DIRECTORY</p><h2 id="employee-edit-title">Edit employee profile</h2><p className="employee-edit-subtitle">Update {editing.full_name || 'this employee'}'s details and access.</p></div><button type="button" className="leave-close" onClick={() => setEditing(null)} aria-label="Close employee editor">×</button></div><form className="admin-form admin-edit-form" onSubmit={save}><div className="employee-edit-section"><h3>Contact details</h3><div className="leave-form-row"><label>Full name<input value={form.full_name} onChange={(event) => update('full_name', event.target.value)} required /></label><label>Official email<input type="email" autoComplete="email" value={form.email} onChange={(event) => update('email', event.target.value)} required /></label></div><div className="leave-form-row"><label>Phone<input autoComplete="tel" value={form.phone_number} onChange={(event) => update('phone_number', event.target.value)} required /></label></div></div>{canCreateEmployee && <div className="employee-edit-section"><h3>Organizational assignment</h3><div className="leave-form-row">{form.organizational_role === 'general_manager' ? <label>Department<input value="All" readOnly /></label> : <label>Department<select className="department-select" value={form.department} onChange={(event) => setForm((current) => ({ ...current, department: event.target.value, department_role: departmentRoleFor(event.target.value), manager_id: '' }))} required><option value="">Select department</option>{departmentOptions.map((department) => <option value={department} key={department}>{department}</option>)}</select></label>}<label>Organizational role<select value={form.organizational_role} onChange={(event) => setForm((current) => ({ ...current, organizational_role: event.target.value, job_position_title: organizationRoleLabels[event.target.value],       department_role: event.target.value === 'general_manager' ? '' : departmentRoleFor(current.department), manager_id: '' }))} required>{Object.entries(organizationRoleLabels).filter(([value]) => value !== 'general_manager' || (isSuperAdmin && (!hasGeneralManager || editing.organizational_role === 'general_manager'))).map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label></div>{form.organizational_role !== 'general_manager' && <label>Reports to — {organizationRoleLabels[editParentRole]}<select value={form.manager_id} onChange={(event) => update('manager_id', event.target.value)} required><option value="">Select manager</option>{editManagerCandidates.map((manager) => <option value={manager.id} key={manager.id}>{formatManagerOption(manager)}</option>)}</select></label>}{['field_agent', 'team_leader', 'department_manager'].includes(form.organizational_role) && <label>Department role<select value={form.department_role} onChange={(event) => update('department_role', event.target.value)} required><option value="">Select department access</option>{departmentRoleFor(form.department) === 'sales' && <option value="sales">Sales and Marketing</option>}{departmentRoleFor(form.department) === 'debt_collection' && <option value="debt_collection">Debt Collection</option>}{departmentRoleFor(form.department) === 'customer_care' && <option value="customer_care">Customer Care</option>}</select></label>}{managerError && <p role="alert">{managerError}</p>}<p className="employee-edit-note">Changing departments or roles updates active access and keeps the previous assignment in history.</p></div>}{isSuperAdmin && editing.id !== currentUser.id && <div className="employee-edit-section"><h3>Account status</h3><label>Status<select value={form.status} onChange={(event) => update('status', event.target.value)}><option value="pending">Pending approval</option><option value="active">Activate</option><option value="deactivated">Deactivate</option><option value="archived">Archive</option></select></label><button type="button" className="leave-secondary-button" onClick={() => changeStatus(editing.id, form.status)}>Update status</button></div>}{isSuperAdmin && <div className="employee-edit-section"><h3>Access level</h3><label>Role<select value={form.role} onChange={(event) => update('role', event.target.value)}><option value="employee">Employee</option><option value="manager">Manager</option><option value="hr_admin">HR Admin</option><option value="system_admin">System Admin</option></select></label><p className="employee-edit-note">Role changes affect the employee's dashboard access and approval permissions.</p></div>}<div className="leave-modal-actions"><button type="button" className="leave-secondary-button action-reset" onClick={() => setEditing(null)}>Cancel</button><button type="submit" className="leave-primary-button">Save changes</button></div></form></div></div>}
+      {editing && <div className="leave-modal-backdrop employee-edit-backdrop" role="presentation"><div className="leave-modal employee-edit-modal" role="dialog" aria-modal="true" aria-labelledby="employee-edit-title"><div className="leave-modal-heading"><div><p className="leave-kicker">TEAM DIRECTORY</p><h2 id="employee-edit-title">Edit employee profile</h2><p className="employee-edit-subtitle">Update {editing.full_name || 'this employee'}'s details and access.</p></div><button type="button" className="leave-close" onClick={() => setEditing(null)} aria-label="Close employee editor">×</button></div><form className="admin-form admin-edit-form" onSubmit={save}><div className="employee-edit-section"><h3>Contact details</h3><div className="leave-form-row"><label>Full name<input value={form.full_name} onChange={(event) => update('full_name', event.target.value)} required /></label><label>Official email<input type="email" autoComplete="email" value={form.email} onChange={(event) => update('email', event.target.value)} required /></label></div><div className="leave-form-row"><label>Phone<input autoComplete="tel" value={form.phone_number} onChange={(event) => update('phone_number', event.target.value)} required /></label></div></div>{canCreateEmployee && <div className="employee-edit-section"><h3>Organizational assignment</h3><div className="leave-form-row">{form.organizational_role === 'general_manager' ? <label>Department<input value="All" readOnly /></label> : <label>Department<select className="department-select" value={form.department} onChange={(event) => setForm((current) => ({ ...current, department: event.target.value, department_role: departmentRoleFor(event.target.value), manager_id: '' }))} required><option value="">Select department</option>{departmentOptions.map((department) => <option value={department} key={department}>{department}</option>)}</select></label>}<label>Organizational role<select value={form.organizational_role} onChange={(event) => setForm((current) => ({ ...current, organizational_role: event.target.value, job_position_title: organizationRoleLabels[event.target.value],       department_role: event.target.value === 'general_manager' ? '' : departmentRoleFor(current.department), manager_id: '' }))} required>{Object.entries(organizationRoleLabels).filter(([value]) => value !== 'general_manager' || (isSuperAdmin && (!hasGeneralManager || editing.organizational_role === 'general_manager'))).map(([value, label]) => <option value={value} key={value}>{label}</option>)}</select></label></div>{form.organizational_role !== 'general_manager' && <label>Reports to — {organizationRoleLabels[editParentRole]}<select value={form.manager_id} onChange={(event) => update('manager_id', event.target.value)} required><option value="">Select manager</option>{editManagerCandidates.map((manager) => <option value={manager.id} key={manager.id}>{formatManagerOption(manager)}</option>)}</select></label>}{['field_agent', 'team_leader', 'department_manager'].includes(form.organizational_role) && <label>Department role<select value={form.department_role} onChange={(event) => update('department_role', event.target.value)} required><option value="">Select department access</option><option value={departmentRoleFor(form.department)}>{departmentRoleLabels[departmentRoleFor(form.department)]}</option></select></label>}{managerError && <p role="alert">{managerError}</p>}<p className="employee-edit-note">Changing departments or roles updates active access and keeps the previous assignment in history.</p></div>}{isSuperAdmin && editing.id !== currentUser.id && <div className="employee-edit-section"><h3>Account status</h3><label>Status<select value={form.status} onChange={(event) => update('status', event.target.value)}><option value="pending">Pending approval</option><option value="active">Activate</option><option value="deactivated">Deactivate</option><option value="archived">Archive</option></select></label><button type="button" className="leave-secondary-button" onClick={() => changeStatus(editing.id, form.status)}>Update status</button></div>}{isSuperAdmin && <div className="employee-edit-section"><h3>Access level</h3><label>Role<select value={form.role} onChange={(event) => update('role', event.target.value)}><option value="employee">Employee</option><option value="manager">Manager</option><option value="system_admin">System Administrator</option></select></label><p className="employee-edit-note">Role changes affect the employee's dashboard access and approval permissions.</p></div>}<div className="leave-modal-actions"><button type="button" className="leave-secondary-button action-reset" onClick={() => setEditing(null)}>Cancel</button><button type="submit" className="leave-primary-button">Save changes</button></div></form></div></div>}
     </section>
   );
 }

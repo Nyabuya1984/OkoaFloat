@@ -78,6 +78,12 @@ export const declineHandover = (requestId, reason) => request(`/requests/${reque
   method: 'POST',
   body: JSON.stringify({ reason }),
 });
+
+export const renominateHandover = (requestId, handoverUserId) => request(`/requests/${requestId}/handover/renominate`, {
+  method: 'POST',
+  body: JSON.stringify({ handover_user_id: handoverUserId }),
+});
+
 export const remindHandoverDelegate = (requestId) => request(`/requests/${requestId}/handover/remind`, {
   method: 'POST',
 });
@@ -95,7 +101,32 @@ export const getPendingLeaveRequests = () => request('/requests/pending');
 export const getTeamCalendar = () => request('/team-calendar');
 export const getLeaveHistory = () => request('/requests/history');
 export const getDelegations = () => request('/requests/delegations');
-export const getHandoverUsers = () => request('/handover-users');
+export const getHandoverUsers = ({ startDate, endDate } = {}) => {
+  const params = new URLSearchParams();
+  if (startDate) params.set('start_date', startDate);
+  if (endDate) params.set('end_date', endDate);
+  const query = params.toString();
+  return request(`/handover-users${query ? `?${query}` : ''}`);
+};
+
+export const getLeaveHistoryReport = (filters = {}) => {
+  const params = new URLSearchParams();
+  Object.entries(filters).forEach(([key, value]) => {
+    if (value !== '' && value !== null && value !== undefined) params.set(key, value);
+  });
+  const query = params.toString();
+  return request(`/reports/requests${query ? `?${query}` : ''}`);
+};
+
+export const archiveLeaveRequest = (requestId, archived = true) => request(
+  `/admin/requests/${requestId}/archive`,
+  { method: 'PATCH', body: JSON.stringify({ archived }) },
+);
+
+export const permanentlyDeleteLeaveRequest = (requestId) => request(
+  `/admin/requests/${requestId}`,
+  { method: 'DELETE' },
+);
 
 export const decideLeaveRequest = (requestId, decision, decisionComment, signature) => request(
   `/requests/${requestId}/${decision}`,

@@ -19,10 +19,10 @@ HR_ADMIN = {
     "email": "admin@okoa.local",
     "phone_number": "+254721143189",
     "password": "Admin@2026!",
-    "role": "super_admin",
+    "role": "SYSTEM_ADMIN",
     "department": "All",
     "employee_name": "System Administrator",
-    "job_position_title": "HR Administrator",
+    "job_position_title": "System Administrator",
     "employer": "Okoa Float Ltd",
     "hire_date": date.today(),
     "is_superuser": True,
@@ -60,7 +60,7 @@ def seed():
         existing = User.query.filter_by(email=HR_ADMIN["email"]).first()
         if existing:
             existing.is_superuser = True
-            existing.role = "super_admin"
+            existing.role = "SYSTEM_ADMIN"
             existing.is_active = True
             existing.account_status = "approved"
             existing.approved_at = existing.approved_at or datetime.utcnow()
@@ -172,7 +172,7 @@ def seed():
         print("=" * 60)
         print(f"  Login:    {HR_ADMIN['email']}")
         print(f"  Password: {HR_ADMIN['password']}")
-        print(f"  Role:     hr_admin")
+        print(f"  Role:     SYSTEM_ADMIN")
         print(f"  NOTE: must_change_password=True — change it after first login.")
         print("=" * 60)
 

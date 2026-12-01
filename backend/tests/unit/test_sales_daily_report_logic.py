@@ -118,7 +118,8 @@ def test_existing_referral_name_is_required_when_referral_is_agreed():
     assert error == "A referral name is required when a referral is agreed"
 
 
-def test_existing_client_interaction_does_not_require_reentering_owner_details():
+@pytest.mark.parametrize("customer_type", ["agent", "sub_agent"])
+def test_existing_client_interaction_saves_owner_details(customer_type):
     employee = SimpleNamespace(id=123, department="Sales and Marketing")
     report, error, status = _create_report(
         employee,
@@ -126,20 +127,237 @@ def test_existing_client_interaction_does_not_require_reentering_owner_details()
             "agent_name": "Existing Agent",
             "agent_number": "AG-202",
             "store_number": "STORE-202",
+            "business_owner_name": "Owner One",
+            "contact_phone": "0712345678",
             "business_location": "Nairobi",
             "date_visited": date.today().isoformat(),
-            "customer_type": "agent",
+            "customer_type": customer_type,
             "outcome": "existing",
             "new_client": "false",
-            "notes": "Followed up on the previous issue.",
-            "referral_agreed": "no",
+            "notes": "The client likes the reliability of the product.",
+            "product_experience": "The client likes the reliability of the product.",
+            "market_insights": "Several nearby shops are interested.",
         },
     )
 
     assert status == 201
     assert error is None
-    assert report.business_owner_name is None
-    assert report.report_data["referral_agreed"] == "no"
+    assert report.business_owner_name == "Owner One"
+    assert report.contact_phone == "0712345678"
+    assert report.report_data["product_experience"] == "The client likes the reliability of the product."
+    assert report.report_data["market_insights"] == "Several nearby shops are interested."
+    assert "referral_agreed" not in report.report_data
+
+
+@pytest.mark.parametrize("customer_type", ["agent", "sub_agent"])
+@pytest.mark.parametrize("required_field", ["business_owner_name", "contact_phone"])
+def test_existing_client_interaction_requires_owner_name_and_contact(customer_type, required_field):
+    employee = SimpleNamespace(id=123, department="Sales and Marketing")
+    payload = {
+        "agent_name": "Existing Agent",
+        "agent_number": "AG-202",
+        "store_number": "STORE-202",
+        "business_owner_name": "Owner One",
+        "contact_phone": "0712345678",
+        "business_location": "Nairobi",
+        "date_visited": date.today().isoformat(),
+        "customer_type": customer_type,
+        "outcome": "existing",
+        "new_client": "false",
+        "notes": "The client likes the reliability of the product.",
+        required_field: "",
+    }
+
+    report, error, status = _create_report(employee, payload)
+
+    assert report is None
+    assert status == 422
+    assert required_field in error
+
+
+@pytest.mark.parametrize("next_step", ["appointment", "ready_to_register"])
+def test_interested_new_client_persists_its_required_next_step(next_step):
+    employee = SimpleNamespace(id=123, department="Sales and Marketing")
+    overrides = {
+        "interest_status": "interested",
+        "interest_next_step": next_step,
+    }
+    if next_step == "appointment":
+        overrides.update({
+            "registration_date": "",
+            "appointment_date": "2026-11-01",
+            "appointment_time": "14:30",
+            "notes": "Follow up at the agreed appointment.",
+        })
+
+    report, error, status = _create_report(
+        employee,
+        _payload("agent", outcome=next_step, **overrides),
+    )
+
+    assert status == 201
+    assert error is None
+    assert report.outcome == next_step
+    assert report.report_data["interest_status"] == "interested"
+    assert report.report_data["interest_next_step"] == next_step
+    assert report.business_owner_name == "Business Owner"
+    assert report.id_number == "ID-100"
+    assert report.contact_phone == "0712345678"
+    assert report.business_location == "Nairobi"
+    assert "referral_agreed" not in report.report_data
+    if next_step == "appointment":
+        assert report.report_data["appointment_status"] == "scheduled"
+
+
+def test_sales_report_persists_gps_coordinates_and_accuracy():
+    employee = SimpleNamespace(id=123, department="Sales and Marketing")
+    payload = _payload(
+        "agent",
+        outcome="appointment",
+        registration_date="",
+        appointment_date="2026-11-01",
+        appointment_time="14:30",
+        notes="Follow up at the agreed appointment.",
+        gps_latitude="-1.2864",
+        gps_longitude="36.8172",
+        gps_accuracy_meters="12",
+    )
+
+    report, error, status = _create_report(employee, payload)
+
+    assert status == 201
+    assert error is None
+    assert report.to_dict()["gps_latitude"] == -1.2864
+    assert report.to_dict()["gps_longitude"] == 36.8172
+    assert report.to_dict()["gps_accuracy_meters"] == 12
+
+
+def test_referral_follow_up_is_initialized_for_referred_clients():
+    employee = SimpleNamespace(id=123, department="Sales and Marketing")
+    report, error, status = _create_report(
+        employee,
+        _payload(
+            "agent",
+            outcome="appointment",
+            registration_date="",
+            appointment_date="2026-11-01",
+            appointment_time="14:30",
+            notes="Follow up at the agreed appointment.",
+            interest_status="interested",
+            interest_next_step="appointment",
+            referral_agreed="yes",
+            referral_name="Referral Contact",
+            referral_contact_number="0712345679",
+        ),
+    )
+
+    assert status == 201
+    assert error is None
+    assert report.report_data["referral_follow_up"] == {
+        "status": "open",
+        "due_date": "2026-10-29",
+        "notes": "",
+    }
+
+
+@pytest.mark.parametrize(
+    ("gps_fields", "error_fragment"),
+    [
+        ({"gps_latitude": "91", "gps_longitude": "36"}, "outside valid ranges"),
+        ({"gps_latitude": "-1.2"}, "must be provided together"),
+        ({"gps_latitude": "nan", "gps_longitude": "36"}, "must be a valid number"),
+    ],
+)
+def test_sales_report_rejects_invalid_gps_coordinates(gps_fields, error_fragment):
+    employee = SimpleNamespace(id=123, department="Sales and Marketing")
+    payload = _payload(
+        "agent",
+        outcome="appointment",
+        registration_date="",
+        appointment_date="2026-11-01",
+        appointment_time="14:30",
+        notes="Follow up at the agreed appointment.",
+        **gps_fields,
+    )
+
+    report, error, status = _create_report(employee, payload)
+
+    assert report is None
+    assert status == 422
+    assert error_fragment in error
+
+
+@pytest.mark.parametrize("next_step", ["appointment", "ready_to_register"])
+@pytest.mark.parametrize("required_field", ["business_owner_name", "id_number", "contact_phone"])
+def test_interested_new_client_requires_owner_details(next_step, required_field):
+    employee = SimpleNamespace(id=123, department="Sales and Marketing")
+    overrides = {
+        "interest_status": "interested",
+        "interest_next_step": next_step,
+        required_field: "",
+    }
+    if next_step == "appointment":
+        overrides.update({
+            "registration_date": "",
+            "appointment_date": "2026-11-01",
+            "appointment_time": "14:30",
+            "notes": "Follow up at the agreed appointment.",
+        })
+
+    report, error, status = _create_report(
+        employee,
+        _payload("agent", outcome=next_step, **overrides),
+    )
+
+    assert report is None
+    assert status == 422
+    assert required_field in error
+
+
+def test_interested_new_client_rejects_a_mismatched_next_step():
+    employee = SimpleNamespace(id=123, department="Sales and Marketing")
+    report, error, status = _create_report(
+        employee,
+        _payload(
+            "agent",
+            outcome="appointment",
+            interest_status="interested",
+            interest_next_step="ready_to_register",
+        ),
+    )
+
+    assert report is None
+    assert status == 422
+    assert "must choose an appointment or ready-to-register next step" in error
+
+
+def test_interested_new_client_requires_referral_details_only_when_referral_is_agreed():
+    employee = SimpleNamespace(id=123, department="Sales and Marketing")
+    payload = _payload(
+        "agent",
+        outcome="appointment",
+        interest_status="interested",
+        interest_next_step="appointment",
+        appointment_date="2026-11-01",
+        appointment_time="14:30",
+        notes="Return for registration",
+        referral_agreed="yes",
+        referral_name="Nearby shop owner",
+    )
+
+    report, error, status = _create_report(employee, payload)
+
+    assert report is None
+    assert status == 422
+    assert "referral contact number" in error
+
+    payload["referral_contact_number"] = "0712345678"
+    report, error, status = _create_report(employee, payload)
+
+    assert status == 201
+    assert error is None
+    assert report.report_data["referral_name"] == "Nearby shop owner"
+    assert report.report_data["referral_contact_number"] == "0712345678"
 
 
 def test_appointment_accepts_valid_date_time_and_remarks():

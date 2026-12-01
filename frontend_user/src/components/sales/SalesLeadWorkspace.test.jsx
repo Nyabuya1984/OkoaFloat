@@ -11,6 +11,48 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
+test('loads the call queue when SMS campaign history fails', async () => {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  global.fetch = jest.fn((url) => {
+    const requestUrl = String(url);
+    const campaignsRequest = requestUrl.includes('/leads/sms/campaigns');
+    const leadsRequest = requestUrl.endsWith('/api/sales/leads');
+    const capabilitiesRequest = requestUrl.includes('/leads/capabilities');
+    const analyticsRequest = requestUrl.includes('/leads/analytics');
+    return Promise.resolve({
+      ok: !campaignsRequest,
+      status: campaignsRequest ? 403 : 200,
+      json: async () => campaignsRequest
+        ? { msg: 'SMS campaign storage is unavailable.' }
+        : capabilitiesRequest
+          ? { data: { can_send_sms: true } }
+          : analyticsRequest
+            ? { data: { statuses: {}, employees: [], funnel: {} } }
+            : { data: leadsRequest ? [{
+              id: 1,
+              lead_name: 'Queue Lead',
+              company_name: 'Queue Shop',
+              phone_number: '+254700000001',
+              status: 'new',
+              assigned_to_id: 7,
+              call_logs: [],
+            }] : [] },
+    });
+  });
+
+  await act(async () => root.render(<SalesLeadWorkspace />));
+
+  expect(container.textContent).toContain('Queue Lead');
+  expect(container.querySelector('.sales-lead-error')).toBeNull();
+  expect(container.querySelector('[aria-label="My SMS campaigns"] [role="alert"]').textContent)
+    .toContain('SMS campaign storage is unavailable.');
+
+  await act(async () => root.unmount());
+  container.remove();
+});
+
 test('manager call sheet exposes standardized outcomes, import, distribution and export controls', async () => {
   const container = document.createElement('div');
   document.body.appendChild(container);
@@ -55,7 +97,9 @@ test('manager call sheet exposes standardized outcomes, import, distribution and
   expect(container.textContent).toContain('Call outcome saved for Jane Owner.');
   expect(container.querySelector('input[aria-label="Select Jane Owner"]')).not.toBeNull();
   expect(container.textContent).toContain("Director's Name");
-  expect(container.textContent).toContain('Download lead template');
+  expect(container.textContent).toContain('Download template');
+  expect(container.querySelectorAll('.sales-lead-template-actions button')).toHaveLength(1);
+  expect(container.querySelector('[aria-label="Template format"]')).not.toBeNull();
   expect(container.textContent).toContain('Upload prospect list (CSV or Excel .xlsx)');
   expect(container.textContent).toContain('Distribute uploaded leads evenly');
   expect(container.textContent).toContain('Split selected evenly');
@@ -86,6 +130,76 @@ test('manager call sheet exposes standardized outcomes, import, distribution and
       body: JSON.stringify({ lead_ids: [4], employee_id: 8 }),
     }),
   );
+
+  await act(async () => root.unmount());
+  container.remove();
+});
+
+test('lead upload displays row validation errors and keeps a single template control', async () => {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  global.fetch = jest.fn((url) => Promise.resolve(
+    String(url).includes('/leads/import')
+      ? {
+        ok: false,
+        status: 422,
+        json: async () => ({
+          data: { errors: [{ row: 2, message: 'A contact name and phone number are required.' }] },
+          error: { message: 'Lead-list validation failed' },
+        }),
+      }
+      : { ok: true, status: 200, json: async () => ({ data: [] }) },
+  ));
+
+  await act(async () => root.render(<SalesLeadWorkspace canManage />));
+  const fileInput = container.querySelector('input[type="file"]');
+  const file = new File(['Business Name,Phone Number\nShop,+254700000001'], 'leads.csv', {
+    type: 'text/csv',
+  });
+  await act(async () => Simulate.change(fileInput, { target: { files: [file] } }));
+  await act(async () => Simulate.submit(container.querySelector('.sales-lead-upload-form')));
+
+  expect(global.fetch).toHaveBeenCalledWith(
+    expect.stringContaining('/api/sales/leads/import'),
+    expect.objectContaining({ method: 'POST', body: expect.any(FormData) }),
+  );
+  expect(container.querySelector('[role="alert"]').textContent).toContain('Row 2');
+  expect(container.querySelector('[role="alert"]').textContent)
+    .toContain('A contact name and phone number are required.');
+
+  await act(async () => root.unmount());
+  container.remove();
+});
+
+test('successful lead upload displays a green success message', async () => {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  global.fetch = jest.fn((url) => Promise.resolve(
+    String(url).includes('/leads/import')
+      ? {
+        ok: true,
+        status: 201,
+        json: async () => ({
+          data: { created: 1, assigned: 0, duplicates: [] },
+          message: 'Imported 1 lead.',
+        }),
+      }
+      : { ok: true, status: 200, json: async () => ({ data: [] }) },
+  ));
+
+  await act(async () => root.render(<SalesLeadWorkspace canManage />));
+  const fileInput = container.querySelector('input[type="file"]');
+  const file = new File(['Business Name,Phone Number\nShop,+254700000001'], 'leads.csv', {
+    type: 'text/csv',
+  });
+  await act(async () => Simulate.change(fileInput, { target: { files: [file] } }));
+  await act(async () => Simulate.submit(container.querySelector('.sales-lead-upload-form')));
+
+  expect(container.querySelector('[role="status"].sales-lead-upload-success').textContent)
+    .toContain('1 leads uploaded');
+  expect(container.querySelector('[role="alert"]')).toBeNull();
 
   await act(async () => root.unmount());
   container.remove();
@@ -220,7 +334,7 @@ test('agent can route a lead escalation to management with a reason', async () =
     expect.objectContaining({
       method: 'POST',
       body: JSON.stringify({
-        level: 'group_leader',
+        level: 'team_leader',
         reason: 'Compliance dispute requires review.',
       }),
     }),
@@ -231,7 +345,7 @@ test('agent can route a lead escalation to management with a reason', async () =
   container.remove();
 });
 
-test('manager can split selected assigned leads after entering a reassignment reason', async () => {
+test('manager can split selected assigned leads without a reassignment reason', async () => {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -257,16 +371,12 @@ test('manager can split selected assigned leads after entering a reassignment re
     { target: { checked: true } },
   ));
   const reassignmentReason = container.querySelector(
-    '[aria-label="Share selected leads"] input[required]',
+    '[aria-label="Share selected leads"] input[maxlength="255"]',
   );
   expect(reassignmentReason).not.toBeNull();
+  expect(reassignmentReason.required).toBe(false);
   const splitButton = [...container.querySelectorAll('button')]
     .find((button) => button.textContent === 'Split selected evenly');
-  expect(splitButton.disabled).toBe(true);
-
-  await act(async () => Simulate.change(reassignmentReason, {
-    target: { value: 'Balance current workloads' },
-  }));
   expect(splitButton.disabled).toBe(false);
   await act(async () => Simulate.click(splitButton));
   expect(global.fetch).toHaveBeenCalledWith(
@@ -275,7 +385,6 @@ test('manager can split selected assigned leads after entering a reassignment re
       method: 'POST',
       body: JSON.stringify({
         lead_ids: [12],
-        reason: 'Balance current workloads',
       }),
     }),
   );
@@ -317,7 +426,7 @@ test('manager can view, edit, archive, and filter leads from compact table actio
   expect(container.querySelector('.sales-lead-select-header').textContent.trim()).toBe('');
   expect(container.querySelector('[aria-label="Select all visible leads"]')).not.toBeNull();
   expect(container.querySelector('[aria-label="Edit Jane Owner"]')).not.toBeNull();
-  expect(container.querySelector('[aria-label="Delete Jane Owner"]')).not.toBeNull();
+  expect(container.querySelector('[aria-label="Archive Jane Owner"]')).not.toBeNull();
 
   await act(async () => Simulate.change(container.querySelector('[aria-label="Filter location"]'), {
     target: { value: 'Westlands' },
@@ -346,12 +455,275 @@ test('manager can view, edit, archive, and filter leads from compact table actio
     }),
   );
 
-  await act(async () => Simulate.click(container.querySelector('[aria-label="Delete Jane Owner"]')));
+  await act(async () => Simulate.click(container.querySelector('[aria-label="Archive Jane Owner"]')));
   expect(global.fetch).toHaveBeenCalledWith(
     expect.stringContaining('/api/sales/leads/21'),
     expect.objectContaining({ method: 'DELETE' }),
   );
   confirm.mockRestore();
+  await act(async () => root.unmount());
+  container.remove();
+});
+
+test('general manager can bulk archive and permanently delete selected leads', async () => {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const lead = {
+    id: 31,
+    lead_name: 'Selected Owner',
+    company_name: 'Selected Shop',
+    phone_number: '+254700000031',
+    status: 'new',
+    assigned_to_id: null,
+    call_logs: [],
+  };
+  const confirm = jest.spyOn(window, 'confirm').mockReturnValue(true);
+  global.fetch = jest.fn((url, options = {}) => {
+    const path = String(url);
+    if (path.includes('/leads/archive/bulk') && options.method === 'POST') {
+      return Promise.resolve({
+        ok: true, status: 200, json: async () => ({ data: { archived: 1 } }),
+      });
+    }
+    if (path.includes('/leads/permanent/bulk') && options.method === 'DELETE') {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ data: { deleted: 1, interaction_history_preserved: true } }),
+      });
+    }
+    const data = path.includes('/assignees')
+      ? [{ id: 8, full_name: 'Sales Rep' }]
+      : path.includes('/capabilities')
+        ? { can_archive: true, can_permanently_delete: true }
+        : path.includes('/analytics')
+          ? { statuses: {}, employees: [], funnel: {} }
+          : path.includes('/follow-ups') || path.includes('/approval-queue')
+            ? []
+            : [lead];
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ data }) });
+  });
+
+  await act(async () => root.render(<SalesLeadWorkspace canManage />));
+  const checkbox = container.querySelector('[aria-label="Select Selected Owner"]');
+  expect(checkbox.disabled).toBe(false);
+  await act(async () => Simulate.change(checkbox, { target: { checked: true } }));
+
+  const archiveButton = [...container.querySelectorAll('button')]
+    .find((button) => button.textContent === 'Archive selected');
+  const permanentDeleteButton = [...container.querySelectorAll('button')]
+    .find((button) => button.textContent === 'Permanently delete selected');
+  expect(archiveButton.disabled).toBe(false);
+  expect(permanentDeleteButton.disabled).toBe(false);
+
+  await act(async () => Simulate.click(archiveButton));
+  expect(global.fetch).toHaveBeenCalledWith(
+    expect.stringContaining('/api/sales/leads/archive/bulk'),
+    expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({ lead_ids: [31] }),
+    }),
+  );
+  const refreshedCheckbox = container.querySelector('[aria-label="Select Selected Owner"]');
+  await act(async () => Simulate.change(refreshedCheckbox, { target: { checked: true } }));
+  const refreshedPermanentDeleteButton = [...container.querySelectorAll('button')]
+    .find((button) => button.textContent === 'Permanently delete selected');
+  await act(async () => Simulate.click(refreshedPermanentDeleteButton));
+  expect(global.fetch).toHaveBeenCalledWith(
+    expect.stringContaining('/api/sales/leads/permanent/bulk'),
+    expect.objectContaining({
+      method: 'DELETE',
+      body: JSON.stringify({ lead_ids: [31] }),
+    }),
+  );
+  expect(container.textContent).toContain('Call and SMS delivery history was preserved.');
+
+  confirm.mockRestore();
+  await act(async () => root.unmount());
+  container.remove();
+});
+
+test('representative can send an individual scheduled SMS and view delivery outcomes', async () => {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const lead = {
+    id: 63,
+    lead_name: 'Jane Owner',
+    business_name: 'Jane Shop',
+    company_name: 'Jane Shop',
+    phone_number: '0720111010',
+    status: 'new',
+    registration_status: 'NOT_REGISTERED',
+    operational_status: 'OPERATIONAL',
+    assigned_to_id: 7,
+    can_send_sms: true,
+    call_logs: [],
+  };
+  const deliveryRows = [
+    {
+      id: 1, business_name: 'Jane Shop', recipient_name: 'Jane Owner',
+      phone_number: '0720111010', status: 'SENT', provider_reference: 'provider-1',
+    },
+    {
+      id: 2, business_name: 'Other Shop', recipient_name: 'Other Owner',
+      phone_number: '0720111011', status: 'FAILED', error_message: 'Provider rejected the message.',
+    },
+  ];
+  global.fetch = jest.fn((url, options = {}) => {
+    const path = String(url);
+    if (path.includes('/sms/campaigns') && options.method === 'POST') {
+      return Promise.resolve({
+        ok: true,
+        status: 202,
+        json: async () => ({ data: {
+          id: 55,
+          name: 'Sales SMS',
+          status: 'SCHEDULED',
+          scheduled_at: '2099-01-03T11:00:00',
+          recipient_count: 1,
+          sent_count: 0,
+          failed_count: 0,
+        } }),
+      });
+    }
+    if (path.includes('/sms/campaigns/55/deliveries')) {
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ data: deliveryRows }) });
+    }
+    if (path.includes('/sms/campaigns')) {
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ data: [{
+        id: 55,
+        name: 'Sales SMS',
+        status: 'SCHEDULED',
+        scheduled_at: '2099-01-03T11:00:00',
+        recipient_count: 1,
+        sent_count: 0,
+        failed_count: 0,
+      }] }) });
+    }
+    if (path.includes('/capabilities')) {
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ data: {
+        can_manage: false,
+        can_send_sms: true,
+      } }) });
+    }
+    if (path.includes('/analytics')) {
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ data: {
+        call_attempts: 0, reached_calls: 0, reachability_rate: 0,
+        registration_counts: {}, statuses: {}, funnel: {}, employees: [],
+        incomplete_bottlenecks: [],
+      } }) });
+    }
+    if (path.includes('/follow-ups')) {
+      return Promise.resolve({ ok: true, status: 200, json: async () => ({ data: [] }) });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({ data: [lead] }) });
+  });
+
+  await act(async () => root.render(<SalesLeadWorkspace />));
+  expect(container.querySelector('[aria-label="Select Jane Owner"]')).not.toBeNull();
+  const individualSend = container.querySelector('[aria-label="Send Message to Jane Owner"]');
+  expect(individualSend).not.toBeNull();
+  expect(individualSend.disabled).toBe(false);
+  await act(async () => Simulate.click(individualSend));
+
+  const scheduleInput = container.querySelector('input[type="datetime-local"]');
+  await act(async () => Simulate.change(scheduleInput, {
+    target: { value: '2099-01-03T11:00' },
+  }));
+  const submitButton = [...container.querySelectorAll('button')]
+    .find((button) => button.textContent === 'Schedule SMS');
+  expect(submitButton).not.toBeNull();
+  await act(async () => Simulate.submit(container.querySelector('.sales-lead-sms-composer')));
+
+  expect(global.fetch).toHaveBeenCalledWith(
+    expect.stringContaining('/api/sales/leads/sms/campaigns'),
+    expect.objectContaining({
+      method: 'POST',
+      body: expect.stringContaining('"lead_ids":[63]'),
+    }),
+  );
+  expect(global.fetch.mock.calls.find(([, options]) => options?.method === 'POST')[1].body)
+    .toContain('"scheduled_at":"2099-01-03T11:00"');
+  expect(container.textContent).toContain('SMS scheduled for');
+  expect(container.textContent).toContain('SENT');
+  expect(container.textContent).toContain('FAILED');
+  expect(container.textContent).toContain('Provider rejected the message.');
+
+  await act(async () => root.unmount());
+  container.remove();
+});
+
+test('representative can select multiple leads and open the bulk SMS composer', async () => {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  const leads = [63, 64].map((id) => ({
+    id,
+    lead_name: `Owner ${id}`,
+    business_name: `Shop ${id}`,
+    phone_number: `07201110${id}`,
+    status: 'new',
+    assigned_to_id: 7,
+    can_send_sms: true,
+    call_logs: [],
+  }));
+  global.fetch = jest.fn((url, options = {}) => {
+    const path = String(url);
+    if (path.includes('/sms/campaigns') && options.method === 'POST') {
+      return Promise.resolve({
+        ok: true,
+        status: 202,
+        json: async () => ({ data: {
+          id: 56,
+          status: 'QUEUED',
+          recipient_count: 2,
+          sent_count: 0,
+          failed_count: 0,
+        } }),
+      });
+    }
+    const data = path.includes('/capabilities')
+      ? { can_manage: false, can_send_sms: true }
+      : path.includes('/analytics')
+        ? { statuses: {}, employees: [], funnel: {} }
+        : [];
+    const responseData = path.includes('/sms/campaigns')
+      ? []
+      : path.includes('/sms/campaigns/56/deliveries')
+        ? []
+        : path.endsWith('/api/sales/leads')
+          ? leads
+          : data;
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ data: responseData }),
+    });
+  });
+
+  await act(async () => root.render(<SalesLeadWorkspace />));
+  const firstLeadCheckbox = container.querySelector('[aria-label="Select Owner 63"]');
+  const secondLeadCheckbox = container.querySelector('[aria-label="Select Owner 64"]');
+  expect(firstLeadCheckbox.disabled).toBe(false);
+  expect(secondLeadCheckbox.disabled).toBe(false);
+
+  await act(async () => Simulate.change(firstLeadCheckbox, { target: { checked: true } }));
+  await act(async () => Simulate.change(secondLeadCheckbox, { target: { checked: true } }));
+
+  expect(container.querySelector('.sales-lead-sms-toolbar').textContent).toContain('2 selected');
+  const bulkSendButton = [...container.querySelectorAll('.sales-lead-sms-toolbar button')]
+    .find((button) => button.textContent === 'Send Message to selected');
+  expect(bulkSendButton.disabled).toBe(false);
+  await act(async () => Simulate.click(bulkSendButton));
+  expect(container.querySelector('[role="dialog"] h4').textContent)
+    .toContain('Send message to 2 assigned leads');
+  await act(async () => Simulate.submit(container.querySelector('.sales-lead-sms-composer')));
+  const campaignRequest = global.fetch.mock.calls.find(([, options]) => options?.method === 'POST');
+  expect(campaignRequest[1].body).toContain('"lead_ids":[63,64]');
+  expect(container.textContent).toContain('SMS queued for 2 recipients.');
+
   await act(async () => root.unmount());
   container.remove();
 });

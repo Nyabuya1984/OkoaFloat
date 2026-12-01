@@ -114,6 +114,7 @@ def seed_sales_demo():
         appointment = now + timedelta(days=2, hours=index) if response == "appointment" else None
         call = SalesCallLog(
             lead_id=lead.id,
+            mpesa_agent_id=lead.id,
             contacted_by_user_id=assignee.id,
             contact_datetime=contact_time,
             contact_date=contact_time.date(),

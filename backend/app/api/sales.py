@@ -1,10 +1,15 @@
 import csv
 import io
+import re
+import tempfile
 import zipfile
 from html import escape
 from datetime import date, datetime, time, timedelta, timezone
+from math import isfinite
 from pathlib import Path
+from urllib.parse import urlparse
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from flask import Blueprint, current_app, jsonify, request, send_from_directory, Response
 from flask_jwt_extended import get_jwt_identity, jwt_required, verify_jwt_in_request
@@ -20,21 +25,32 @@ from app.models import (
     Customer,
     DebtCollectionDebtor,
     DepartmentAssignmentHistory,
+    LeaveRequest,
+    MFloatMessageTemplate,
     Notification,
     Role,
     SalesDailyReport,
+    SalesAppointment,
+    SalesAppointmentReminderDelivery,
+    SalesAppointmentReminderSetting,
+    DEFAULT_SALES_APPOINTMENT_REMINDER_TIME,
     SalesCallLog,
     SalesFollowUp,
     SalesLead,
+    SalesLeadSmsCampaign,
+    SalesLeadSmsDelivery,
     SalesRegistration,
     User,
     UserRole,
+    auto_approve_sales_appointment_if_due,
 )
 from app.services.sales_reports_v2 import compliance, daily_submissions, document_gaps, funnel, integrity, locations, regions, registrations, summary, top_performers
+from app.services.sms import send_sms
 from app.services.registration_analytics import (
     DOCUMENT_ALIASES as REGISTRATION_DOCUMENT_ALIASES,
     DOCUMENT_LABELS as REGISTRATION_DOCUMENT_LABELS,
     DOCUMENT_REQUIREMENTS as REGISTRATION_DOCUMENT_REQUIREMENTS,
+    WITNESS_REQUIREMENTS,
     as_bool as _analytics_bool,
     calculate_registration_analytics,
     calculate_employee_performance,
@@ -48,17 +64,48 @@ from app.services.registration_analytics import (
     registration_status as _analytics_status,
     report_data as _analytics_report_data,
 )
-from app.utils.rbac import can, enforce_permission, is_hr_admin, is_system_admin, require_scope
+from app.services.native_pivot_table import add_native_registration_pivot
+from app.utils.rbac import can, enforce_permission, is_system_admin, require_scope
 from app.utils.organization import get_active_assignment, require_active_department_write
+
+REGISTRATION_REMINDER_CONTACT_FOOTER = (
+    "Send documents to infor@okoafloat.com. For more info,visit:www.okoafloat.com. "
+    "Customer care: +254 703 777 555"
+)
+LEGACY_REGISTRATION_REMINDER_CONTACT_FOOTER = (
+    "Send documents to infor@okoafloat.com. More info: https://www.okoafloat.com/. "
+    "Customer care (24/7): +254 703 777 555 | info@okoafloat.com."
+)
+DEFAULT_SALES_LEAD_SMS_TEMPLATE = (
+    "{{business_name}}, don't lose customers due to float shortage! "
+    "Okoa Float offers additional float from KSh 5,000 up to KSh 20 MILLION "
+    "at 0.2% daily. Dial *898# to register and keep your business running. "
+    "Contact {{representative_name}} on {{representative_phone}}.\n| Okoa Float"
+)
+SALES_LEAD_SMS_PLACEHOLDERS = {
+    "business_name",
+    "representative_name",
+    "representative_phone",
+}
+
+
+def _with_registration_reminder_contact_footer(message):
+    message = message.replace(LEGACY_REGISTRATION_REMINDER_CONTACT_FOOTER, "").rstrip()
+    if REGISTRATION_REMINDER_CONTACT_FOOTER not in message:
+        return f"{message}\n\n{REGISTRATION_REMINDER_CONTACT_FOOTER}"
+    return message
 
 sales_bp = Blueprint("sales", __name__, url_prefix="/api/sales")
 DOCUMENT_FIELDS = {"business_permit", "individual_kra_pin", "six_months_commission", "subagent_agent_contract", "owner_national_id", "sign_contract", "certificate_of_incorporation", "company_kra_pin", "owners_directors_national_ids", "cr12_directors", "commission_statement", "kra_pin", "national_id", "contract", "cr12"}
 CUSTOMER_TYPES = {"agent", "sub_agent"}
-OUTCOMES = {"existing", "interested", "not_interested", "registered", "ready_to_register", "appointment", "undecided", "promised", "declined"}
+OUTCOMES = {"existing", "interested", "not_interested", "registered", "ready_to_register", "appointment", "inquiry", "undecided", "promised", "declined"}
 DOCUMENT_REQUIREMENTS = {
     "sub_agent": {"business_permit", "individual_kra_pin", "six_months_commission", "subagent_agent_contract", "owner_national_id", "sign_contract"},
     "agent": {"certificate_of_incorporation", "company_kra_pin", "six_months_commission", "owners_directors_national_ids", "cr12_directors"},
 }
+SALES_APPOINTMENT_TIMEZONE = ZoneInfo("Africa/Nairobi")
+SALES_APPOINTMENT_DURATION = timedelta(minutes=30)
+SALES_APPOINTMENT_ACTIVE_STATUSES = {"scheduled", "rescheduled"}
 DOCUMENT_ALIASES = {"individual_kra_pin": "kra_pin", "six_months_commission": "commission_statement", "subagent_agent_contract": "contract", "owner_national_id": "national_id", "certificate_of_incorporation": "incorporation_certificate", "owners_directors_national_ids": "national_id", "cr12_directors": "cr12"}
 CLIENT_LOOKUP_FIELDS = {
     "agent_name": "agent_name",
@@ -69,7 +116,11 @@ REPORT_DATA_FIELDS = {
     "new_client", "heard_about_okoa", "interested_in_okoa", "already_uses_okoa", "customers_visited",
     "registered_count", "appointment_count", "undecided_count", "not_interested_count", "referral_count",
     "referral_name", "referral_details", "referral_agreed", "referral_contact_number", "appointment_date", "appointment_time", "follow_up_details", "contract_status", "registration_status", "client_type",
-    "mpesa_admin_id_number", "mpesa_admin_phone",
+    "interest_status", "interest_next_step", "product_experience", "market_insights",
+    "appointment_status", "appointment_channel", "appointment_meeting_link",
+    "mpesa_admin_id_number", "mpesa_admin_phone", "gps_latitude", "gps_longitude",
+    "gps_accuracy_meters",
+    "appointment_source_report_id", "obtained_from_appointment",
 }
 CSV_FIELDS = [
     "employee_id", "employee_name",
@@ -79,8 +130,10 @@ CSV_FIELDS = [
     "new_client", "heard_about_okoa", "interested_in_okoa", "already_uses_okoa", "customers_visited",
     "registered_count", "appointment_count", "undecided_count", "not_interested_count", "referral_count",
     "referral_agreed", "referral_name", "referral_details", "referral_contact_number",
-    "appointment_date", "appointment_time", "follow_up_details", "contract_status",
+    "appointment_date", "appointment_time", "appointment_status", "appointment_channel",
+    "appointment_meeting_link", "follow_up_details", "contract_status",
     "mpesa_admin_id_number", "mpesa_admin_phone", "notes",
+    "gps_latitude", "gps_longitude", "gps_accuracy_meters",
     *sorted(DOCUMENT_FIELDS),
 ]
 
@@ -94,6 +147,10 @@ def _user():
 
 @sales_bp.before_request
 def enforce_dashboard_feature_access():
+    is_telesales_lead_request = (
+        request.path == "/api/sales/leads"
+        or request.path.startswith("/api/sales/leads/")
+    )
     if request.method == "GET" and request.endpoint == "sales.lookup_clients":
         verify_jwt_in_request()
         viewer = _user()
@@ -121,12 +178,23 @@ def enforce_dashboard_feature_access():
             return None
         if (
             viewer
+            and viewer.is_currently_active()
+            and viewer.account_status == "approved"
+            and is_telesales_lead_request
+            and _lead_manager_scope(viewer)
+        ):
+            return None
+        if (
+            viewer
             and request.endpoint in {
                 "sales.list_reports",
                 "sales.registration_analytics",
                 "sales.registration_analytics_records",
+                "sales.registration_reminder_templates",
                 "sales.employee_registration_performance",
+                "sales.export_employee_registration_performance",
                 "sales.field_agent_analytics",
+                "sales.field_agent_calendar",
                 "sales.export_field_agent_analytics",
                 "sales.list_report_recovery_follow_ups",
                 "sales.export_reports",
@@ -162,9 +230,63 @@ def enforce_dashboard_feature_access():
             # endpoint. The route still runs the shared Sales validation below.
             return None
     if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
-        access_response = require_active_department_write("sales")(lambda: None)()
-        if access_response is not None:
-            return access_response
+        verify_jwt_in_request()
+        viewer = _user()
+        assignment = get_active_assignment(viewer.id) if viewer else None
+        organization_wide_manager = bool(
+            viewer
+            and viewer.is_currently_active()
+            and viewer.account_status == "approved"
+            and (
+                is_system_admin(viewer)
+                or (
+                    assignment
+                    and assignment.organizational_role == "general_manager"
+                )
+            )
+        )
+        telesales_manager = bool(
+            viewer
+            and is_telesales_lead_request
+            and _lead_manager_scope(viewer)
+        )
+        sales_registration_manager = bool(
+            viewer
+            and request.endpoint in {
+                "sales.update_report",
+                "sales.delete_report",
+                "sales.archive_sales_reports",
+                "sales.restore_sales_report",
+                "sales.send_registration_document_reminder",
+                "sales.archive_employee_registration_reports",
+                "sales.restore_registration_record",
+                "sales.registration_reminder_templates",
+                "sales.registration_reminder_template_detail",
+                "sales.decide_sales_appointment",
+                "sales.archive_sales_appointment",
+            }
+            and _sales_management_assignment(viewer, assignment)
+        )
+        if (
+            not organization_wide_manager
+            and not telesales_manager
+            and not sales_registration_manager
+        ):
+            access_response = require_active_department_write("sales")(lambda: None)()
+            if access_response is not None:
+                return access_response
+        if sales_registration_manager:
+            return None
+    if is_telesales_lead_request and _lead_manager_scope(_user()):
+        return None
+    if (
+        request.endpoint in {
+            "sales.update_sales_appointment_reminder_settings",
+            "sales.update_report_appointment",
+        }
+        and is_system_admin(_user())
+    ):
+        return None
     permission = (
         "sales_reports.write"
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}
@@ -203,10 +325,18 @@ def _sales_management_assignment(viewer, assignment=None):
 
 
 def _sales_employee_query():
-    return (
-        User.query.join(UserRole, UserRole.user_id == User.id)
-        .join(Role, Role.id == UserRole.role_id)
-        .filter(Role.name == "sales", User.account_status == "approved")
+    role_user_ids = db.session.query(UserRole.user_id).join(
+        Role, Role.id == UserRole.role_id
+    ).filter(Role.name == "sales")
+    assigned_sales_user_ids = db.session.query(
+        DepartmentAssignmentHistory.user_id
+    ).filter(
+        DepartmentAssignmentHistory.ended_at.is_(None),
+        func.lower(func.trim(DepartmentAssignmentHistory.role_name)) == "sales",
+    )
+    return User.query.filter(
+        User.account_status == "approved",
+        User.id.in_(role_user_ids.union(assigned_sales_user_ids)),
     )
 
 
@@ -243,6 +373,59 @@ def _sales_employee_ids_for_manager(viewer, assignment):
     return db.session.query(User.id).filter(User.id == -1)
 
 
+def _sales_employee_ids_for_department(assignment):
+    employees = _sales_employee_query().filter(
+        User.is_active.is_(True),
+        User.is_archived.is_(False),
+        User.is_deleted.is_(False),
+    )
+    if assignment.department_id:
+        assigned_user_ids = db.session.query(
+            DepartmentAssignmentHistory.user_id
+        ).filter(
+            DepartmentAssignmentHistory.department_id == assignment.department_id,
+            DepartmentAssignmentHistory.ended_at.is_(None),
+        )
+        employees = employees.filter(
+            or_(
+                User.department_id == assignment.department_id,
+                User.id.in_(assigned_user_ids),
+            )
+        )
+    else:
+        employees = employees.filter(
+            func.lower(User.department) == assignment.department_name.strip().lower()
+        )
+    return employees.with_entities(User.id)
+
+
+def _sales_employee_ids_for_distribution(viewer, assignment):
+    if assignment == "org" or assignment.organizational_role == "general_manager":
+        candidate_ids = _sales_employee_query().with_entities(User.id)
+    elif assignment.organizational_role == "team_leader":
+        candidate_ids = _sales_employee_ids_for_department(assignment)
+    else:
+        candidate_ids = _sales_employee_ids_for_manager(viewer, assignment)
+
+    management_assignment_ids = db.session.query(
+        DepartmentAssignmentHistory.user_id
+    ).filter(
+        DepartmentAssignmentHistory.ended_at.is_(None),
+        DepartmentAssignmentHistory.organizational_role.in_({
+            "general_manager",
+            "department_manager",
+            "team_leader",
+        }),
+    )
+    return _sales_employee_query().filter(
+        User.id.in_(candidate_ids),
+        ~User.id.in_(management_assignment_ids),
+        User.is_active.is_(True),
+        User.is_archived.is_(False),
+        User.is_deleted.is_(False),
+    ).with_entities(User.id)
+
+
 def _scope_sales_reports(query, viewer):
     assignment = _sales_management_assignment(viewer)
     if assignment and assignment.organizational_role == "general_manager":
@@ -251,15 +434,19 @@ def _scope_sales_reports(query, viewer):
         employee_ids = _sales_employee_ids_for_manager(viewer, assignment)
         return query.filter(SalesDailyReport.employee_id.in_(employee_ids))
     if is_system_admin(viewer) or (
-        can(viewer, "sales_reports.view") and is_hr_admin(viewer)
+        can(viewer, "sales_reports.view") and is_system_admin(viewer)
     ):
         return query
     return query.filter(SalesDailyReport.employee_id == viewer.id)
 
 
-def _is_sales_department(value):
+def _normalize_department_name(value):
     normalized = (value or "").strip().lower().replace("&", " and ").replace("-", " ")
-    normalized = " ".join(normalized.split())
+    return " ".join(normalized.split())
+
+
+def _is_sales_department(value):
+    normalized = _normalize_department_name(value)
     return "sales" in normalized or "marketing" in normalized
 
 
@@ -267,9 +454,24 @@ def _as_bool(value):
     return str(value or "").strip().lower() in {"1", "true", "yes", "y"}
 
 
+def _has_report_referral(report_data):
+    try:
+        referral_count = int(report_data.get("referral_count") or 0)
+    except (TypeError, ValueError, OverflowError):
+        referral_count = 0
+    return (
+        report_data.get("referral_agreed") == "yes"
+        or referral_count > 0
+        or any(
+            str(report_data.get(field) or "").strip()
+            for field in ("referral_name", "referral_contact_number", "referral_details")
+        )
+    )
+
+
 def _report_data(payload):
     data = {field: payload.get(field) for field in REPORT_DATA_FIELDS if field in payload}
-    for field in {"new_client"}:
+    for field in {"new_client", "obtained_from_appointment"}:
         if field in data:
             data[field] = _as_bool(data[field])
     for field in {"customers_visited", "registered_count", "appointment_count", "undecided_count", "not_interested_count", "referral_count"}:
@@ -280,6 +482,34 @@ def _report_data(payload):
                 raise ValueError(f"{field} must be a whole number")
             if data[field] < 0:
                 raise ValueError(f"{field} cannot be negative")
+    for field in ("gps_latitude", "gps_longitude", "gps_accuracy_meters"):
+        if field not in data:
+            continue
+        value = data[field]
+        if value in (None, ""):
+            data.pop(field)
+            continue
+        if isinstance(value, bool):
+            raise ValueError(f"{field} must be a valid number")
+        try:
+            data[field] = float(value)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"{field} must be a valid number") from None
+        if not isfinite(data[field]):
+            raise ValueError(f"{field} must be a valid number")
+    latitude = data.get("gps_latitude")
+    longitude = data.get("gps_longitude")
+    accuracy = data.get("gps_accuracy_meters")
+    if (latitude is None) != (longitude is None):
+        raise ValueError("gps_latitude and gps_longitude must be provided together")
+    if latitude is not None and (
+        not -90 <= latitude <= 90
+        or not -180 <= longitude <= 180
+        or (latitude == 0 and longitude == 0)
+    ):
+        raise ValueError("GPS coordinates are outside valid ranges")
+    if accuracy is not None and (latitude is None or accuracy < 0):
+        raise ValueError("GPS accuracy requires coordinates and cannot be negative")
     return data
 
 
@@ -301,6 +531,20 @@ def _create_report(employee, payload, uploaded_files=None):
         return None, str(error), 422
     if not payload.get("agent_name") or not date_visited:
         return None, "Agent name and date visited are required", 422
+    if report_data.get("obtained_from_appointment"):
+        try:
+            source_report_id = int(report_data.get("appointment_source_report_id") or 0)
+        except (TypeError, ValueError):
+            source_report_id = 0
+        if source_report_id:
+            source_report = db.session.get(SalesDailyReport, source_report_id)
+            if (
+                not source_report
+                or not source_report.appointment
+                or _scope_sales_reports(db.session.query(SalesDailyReport).filter(SalesDailyReport.id == source_report_id), employee).first() is None
+            ):
+                return None, "The source appointment could not be found", 422
+            report_data["appointment_source_report_id"] = source_report_id
     if payload.get("customer_type") not in CUSTOMER_TYPES or payload.get("outcome") not in OUTCOMES:
         return None, "Choose a valid customer type and visit outcome", 422
     documents, document_error = _validate_documents(payload, payload["customer_type"], payload["outcome"])
@@ -309,32 +553,102 @@ def _create_report(employee, payload, uploaded_files=None):
     if "new_client" in report_data:
         is_new_client = report_data["new_client"]
         report_data["client_type"] = "new" if is_new_client else "existing"
-        if is_new_client and payload["outcome"] not in {"interested", "not_interested", "appointment", "ready_to_register"}:
+        if is_new_client and payload["outcome"] not in {"interested", "not_interested", "appointment", "ready_to_register", "inquiry"}:
             return None, "Choose a valid new-client outcome", 422
         if not is_new_client and payload["outcome"] != "existing":
             return None, "Existing-client reports must use the existing outcome", 422
+        interest_status = payload.get("interest_status") or ""
+        if is_new_client and interest_status not in {"", "interested"}:
+            return None, "Choose a valid client interest status", 422
+        if is_new_client and interest_status == "interested":
+            if (
+                payload.get("outcome") not in {"appointment", "ready_to_register", "inquiry"}
+                or payload.get("interest_next_step") != payload.get("outcome")
+            ):
+                return None, "Interested clients must choose appointment, inquiry, or ready-to-register", 422
+            report_data["interest_status"] = "interested"
+            report_data["interest_next_step"] = payload["interest_next_step"]
+        else:
+            report_data.pop("interest_status", None)
+            report_data.pop("interest_next_step", None)
 
         required_fields = ["agent_name", "agent_number", "store_number", "business_location"]
-        if not is_new_client or payload["outcome"] in {"interested", "not_interested", "appointment"}:
+        if not is_new_client or interest_status == "interested":
+            required_fields.extend(["business_owner_name", "contact_phone"])
+            if is_new_client:
+                required_fields.append("id_number")
+        if not is_new_client or payload["outcome"] in {"interested", "not_interested", "appointment", "inquiry"}:
             required_fields.append("notes")
         if payload["outcome"] == "appointment":
             required_fields.extend(["appointment_date", "appointment_time"])
             try:
                 appointment_date = _date(payload.get("appointment_date"))
-                time.fromisoformat(payload.get("appointment_time", ""))
+                appointment_time = time.fromisoformat(payload.get("appointment_time", ""))
             except (TypeError, ValueError):
                 return None, "Appointment date and time must be valid", 422
             if not appointment_date:
                 return None, "Appointment date and time must be valid", 422
+            report_data["appointment_date"] = appointment_date.isoformat()
+            report_data["appointment_time"] = appointment_time.strftime("%H:%M")
+            channel = str(payload.get("appointment_channel") or "in_person").strip().lower()
+            if channel not in {"in_person", "virtual"}:
+                return None, "Appointment channel must be in_person or virtual", 422
+            report_data["appointment_channel"] = channel
+            meeting_link = str(payload.get("appointment_meeting_link") or "").strip()
+            if channel == "virtual":
+                parsed_link = urlparse(meeting_link)
+                if parsed_link.scheme not in {"http", "https"} or not parsed_link.netloc:
+                    return None, "A valid meeting link is required for virtual appointments", 422
+                report_data["appointment_meeting_link"] = meeting_link
+            else:
+                report_data.pop("appointment_meeting_link", None)
+            report_data["appointment_status"] = "scheduled"
+        else:
+            for field in (
+                "appointment_status",
+                "appointment_channel",
+                "appointment_meeting_link",
+            ):
+                report_data.pop(field, None)
         if not is_new_client:
-            if payload.get("referral_agreed") not in {"yes", "no"}:
-                return None, "Choose whether the existing client agreed to a referral", 422
-            report_data["referral_agreed"] = payload["referral_agreed"]
-            if payload["referral_agreed"] == "yes":
+            report_data["product_experience"] = (
+                str(payload.get("product_experience") or payload.get("notes") or "").strip()
+            )
+            report_data["market_insights"] = str(payload.get("market_insights") or "").strip()
+        else:
+            report_data.pop("product_experience", None)
+            report_data.pop("market_insights", None)
+        if (
+            not is_new_client
+            or payload.get("interest_status") == "interested"
+            or payload["outcome"] == "interested"
+        ):
+            referral_agreed = payload.get("referral_agreed") or ""
+            if referral_agreed not in {"", "yes", "no"}:
+                return None, "Referral response must be yes or no", 422
+            if referral_agreed:
+                report_data["referral_agreed"] = referral_agreed
+            else:
+                report_data.pop("referral_agreed", None)
+            if referral_agreed != "yes":
+                for field in ("referral_name", "referral_contact_number", "referral_details"):
+                    report_data.pop(field, None)
+            if referral_agreed == "yes":
                 if not (payload.get("referral_name") or "").strip():
                     return None, "A referral name is required when a referral is agreed", 422
                 if not (payload.get("referral_contact_number") or "").strip():
                     return None, "A referral contact number is required when a referral is agreed", 422
+        else:
+            for field in ("referral_agreed", "referral_name", "referral_contact_number", "referral_details"):
+                report_data.pop(field, None)
+        if _has_report_referral(report_data):
+            report_data["referral_follow_up"] = {
+                "status": "open",
+                "due_date": (date_visited + timedelta(days=7)).isoformat(),
+                "notes": "",
+            }
+        else:
+            report_data.pop("referral_follow_up", None)
         if payload["outcome"] == "ready_to_register":
             required_fields.extend(
                 ["registration_date", "witness_name", "witness_id_number", "witness_phone"]
@@ -395,6 +709,130 @@ def _create_report(employee, payload, uploaded_files=None):
             },
         }
     return report, None, 201
+
+
+def _appointment_interval(date_value, time_value):
+    try:
+        appointment_date = _date(date_value)
+        appointment_time = time.fromisoformat(str(time_value or ""))
+    except (TypeError, ValueError):
+        raise ValueError("A valid appointment date and time are required") from None
+    if not appointment_date:
+        raise ValueError("A valid appointment date and time are required")
+    local_start = datetime.combine(
+        appointment_date,
+        appointment_time,
+        tzinfo=SALES_APPOINTMENT_TIMEZONE,
+    )
+    start_at_utc = local_start.astimezone(timezone.utc).replace(tzinfo=None)
+    if start_at_utc <= datetime.utcnow():
+        raise ValueError("Appointment must be scheduled for a future time")
+    return start_at_utc, start_at_utc + SALES_APPOINTMENT_DURATION
+
+
+def _appointment_reminder_settings():
+    return db.session.get(SalesAppointmentReminderSetting, 1)
+
+
+def _appointment_reminder_time_value(value, appointment):
+    if value in (None, ""):
+        return None
+    try:
+        local_value = datetime.fromisoformat(str(value))
+    except ValueError:
+        raise ValueError("A valid custom reminder date and time are required") from None
+    local_timezone = ZoneInfo(appointment.timezone_name or "Africa/Nairobi")
+    if local_value.tzinfo is None:
+        local_value = local_value.replace(tzinfo=local_timezone)
+    else:
+        local_value = local_value.astimezone(local_timezone)
+    return local_value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _cancel_pending_appointment_deliveries(appointment, reason):
+    SalesAppointmentReminderDelivery.query.filter(
+        SalesAppointmentReminderDelivery.appointment_id == appointment.id,
+        SalesAppointmentReminderDelivery.status.in_({"queued", "processing", "failed"}),
+    ).update(
+        {"status": "cancelled", "last_error": reason},
+        synchronize_session=False,
+    )
+
+
+def _appointment_availability_error(employee_id, start_at_utc, end_at_utc, exclude_report_id=None):
+    employee = (
+        User.query.filter_by(id=employee_id)
+        .with_for_update()
+        .first()
+    )
+    if not employee or not employee.is_currently_active():
+        return "The assigned representative is no longer active"
+    local_start = start_at_utc.replace(tzinfo=timezone.utc).astimezone(
+        SALES_APPOINTMENT_TIMEZONE
+    )
+    local_end = end_at_utc.replace(tzinfo=timezone.utc).astimezone(
+        SALES_APPOINTMENT_TIMEZONE
+    )
+    approved_leave = LeaveRequest.query.filter(
+        LeaveRequest.user_id == employee_id,
+        LeaveRequest.status == "approved",
+        LeaveRequest.start_date <= local_end.date(),
+        LeaveRequest.end_date >= local_start.date(),
+    ).first()
+    if approved_leave:
+        return "The representative is on approved leave during that date"
+    conflicts = SalesAppointment.query.filter(
+        SalesAppointment.employee_id == employee_id,
+        SalesAppointment.status.in_(SALES_APPOINTMENT_ACTIVE_STATUSES),
+        SalesAppointment.archived_at.is_(None),
+        SalesAppointment.start_at_utc < end_at_utc,
+        SalesAppointment.end_at_utc > start_at_utc,
+    )
+    if exclude_report_id is not None:
+        conflicts = conflicts.filter(SalesAppointment.report_id != exclude_report_id)
+    if conflicts.first():
+        return "The representative already has an appointment during that time"
+    return None
+
+
+def _sync_report_appointment(report):
+    report_data = dict(report.report_data or {})
+    if report.outcome != "appointment":
+        return None
+    try:
+        start_at_utc, end_at_utc = _appointment_interval(
+            report_data.get("appointment_date"),
+            report_data.get("appointment_time"),
+        )
+    except ValueError as error:
+        return str(error)
+    availability_error = _appointment_availability_error(
+        report.employee_id,
+        start_at_utc,
+        end_at_utc,
+    )
+    if availability_error:
+        return availability_error
+    employee = db.session.get(User, report.employee_id)
+    if not report.business_owner_name or not report.contact_phone:
+        return "Appointments require the business owner's name and contact phone"
+    report.appointment = SalesAppointment(
+        employee_id=report.employee_id,
+        client_name=report.business_owner_name,
+        business_name=report.agent_name,
+        client_phone=report.contact_phone,
+        representative_name=employee.full_name,
+        representative_phone=employee.phone_number or employee.contact_phone,
+        start_at_utc=start_at_utc,
+        end_at_utc=end_at_utc,
+        timezone_name="Africa/Nairobi",
+        channel=report_data.get("appointment_channel") or "in_person",
+        location=report.business_location,
+        meeting_link=report_data.get("appointment_meeting_link"),
+        status="scheduled",
+        reminder_status="pending",
+    )
+    return None
 
 
 def _client_category(value):
@@ -606,6 +1044,16 @@ def create_report():
         return _error(error, status)
     db.session.add(report)
     db.session.flush()
+    appointment_error = _sync_report_appointment(report)
+    if appointment_error:
+        db.session.rollback()
+        conflict = (
+            "already has an appointment" in appointment_error
+            or "approved leave" in appointment_error
+            or "no longer active" in appointment_error
+        )
+        return _error(appointment_error, 409 if conflict else 422)
+    telesales_lead, ingestion_status = _ingest_daily_report_lead(report)
     db.session.add(AuditLog(
         actor_id=employee.id,
         action="sales_report_created",
@@ -614,7 +1062,15 @@ def create_report():
         event_metadata={"visit_mode": report.visit_mode, "outcome": report.outcome},
     ))
     db.session.commit()
-    return jsonify({"data": report.to_dict(), "error": None, "message": "Daily sales report submitted."}), 201
+    return jsonify({
+        "data": {
+            **report.to_dict(),
+            "telesales_agent_id": telesales_lead.id if telesales_lead else None,
+            "telesales_agent_ingestion": ingestion_status,
+        },
+        "error": None,
+        "message": "Daily sales report submitted.",
+    }), 201
 
 
 @sales_bp.get("/reports")
@@ -623,7 +1079,15 @@ def list_reports():
     viewer = _user()
     if not viewer or not viewer.is_currently_active() or viewer.account_status != "approved":
         return _error("Active user not found", 403)
+    archived = (request.args.get("archived") or "false").strip().lower()
+    if archived not in {"true", "false"}:
+        return _error("archived must be true or false", 422)
     query = _scope_sales_reports(_sales_reports(), viewer)
+    query = query.filter(
+        SalesDailyReport.archived_at.is_not(None)
+        if archived == "true"
+        else SalesDailyReport.archived_at.is_(None)
+    )
     if request.args.get("from"):
         query = query.filter(SalesDailyReport.date_visited >= _date(request.args["from"]))
     if request.args.get("to"):
@@ -641,6 +1105,91 @@ def list_reports():
     return jsonify({"data": [report.to_dict() for report in reports], "error": None})
 
 
+@sales_bp.post("/reports/archive")
+@jwt_required()
+def archive_sales_reports():
+    viewer = _user()
+    if not viewer or not viewer.is_currently_active() or viewer.account_status != "approved":
+        return _error("Active user not found", 403)
+    assignment = _sales_management_assignment(viewer)
+    if not is_system_admin(viewer) and not assignment:
+        return _error("Only Sales & Marketing managers can archive visit reports.", 403)
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _error("A JSON request body is required.", 422)
+    report_ids = payload.get("report_ids")
+    if (
+        not isinstance(report_ids, list)
+        or not report_ids
+        or len(report_ids) > 500
+        or any(
+            isinstance(report_id, bool)
+            or not isinstance(report_id, int)
+            or report_id < 1
+            for report_id in report_ids
+        )
+    ):
+        return _error("report_ids must contain between 1 and 500 positive integer IDs.", 422)
+    report_ids = list(dict.fromkeys(report_ids))
+    reports = _scope_sales_reports(_sales_reports(), viewer).filter(
+        SalesDailyReport.id.in_(report_ids),
+        SalesDailyReport.archived_at.is_(None),
+    ).all()
+    if len(reports) != len(report_ids):
+        return _error("One or more reports were not found in your permitted scope.", 404)
+
+    archived_at = datetime.utcnow()
+    for report in reports:
+        report.archived_at = archived_at
+        report.archived_by_id = viewer.id
+    db.session.add(AuditLog(
+        actor_id=viewer.id,
+        action="sales_reports_archived",
+        entity="SalesDailyReport",
+        entity_id=",".join(str(report_id) for report_id in report_ids),
+        event_metadata={"report_ids": report_ids, "archived_count": len(reports)},
+    ))
+    db.session.commit()
+    return jsonify({
+        "data": {"report_ids": report_ids, "archived_count": len(reports)},
+        "error": None,
+        "message": "Sales visit reports archived.",
+    })
+
+
+@sales_bp.post("/reports/<int:report_id>/restore")
+@jwt_required()
+def restore_sales_report(report_id):
+    viewer = _user()
+    if not viewer or not viewer.is_currently_active() or viewer.account_status != "approved":
+        return _error("Active user not found", 403)
+    assignment = _sales_management_assignment(viewer)
+    if not is_system_admin(viewer) and not assignment:
+        return _error("Only Sales & Marketing managers can restore visit reports.", 403)
+    report = _scope_sales_reports(_sales_reports(), viewer).filter(
+        SalesDailyReport.id == report_id,
+        SalesDailyReport.archived_at.is_not(None),
+    ).first()
+    if not report:
+        return _error("Archived report not found in your permitted scope.", 404)
+    report.archived_at = None
+    report.archived_by_id = None
+    db.session.add(AuditLog(
+        actor_id=viewer.id,
+        action="sales_report_restored",
+        entity="SalesDailyReport",
+        entity_id=str(report.id),
+        event_metadata={"report_id": report.id, "employee_id": report.employee_id},
+    ))
+    db.session.commit()
+    return jsonify({
+        "data": {"id": report.id, "is_archived": False},
+        "error": None,
+        "message": "Sales visit report restored.",
+    })
+
+
 @sales_bp.patch("/reports/<int:report_id>")
 @jwt_required()
 def update_report(report_id):
@@ -654,8 +1203,11 @@ def update_report(report_id):
     active_assignment = get_active_assignment(viewer.id)
     if (
         not active_assignment
-        or (report.department or "").strip().lower()
-        != active_assignment.department_name.strip().lower()
+        or (
+            active_assignment.organizational_role != "general_manager"
+            and _normalize_department_name(report.department)
+            != _normalize_department_name(active_assignment.department_name)
+        )
     ):
         return _error("Reports outside your active department are read-only", 403)
     payload = request.get_json(silent=True) or {}
@@ -708,6 +1260,47 @@ def update_report(report_id):
     return jsonify({"data": report.to_dict(), "error": None, "message": "Sales report updated."})
 
 
+@sales_bp.delete("/reports/<int:report_id>")
+@jwt_required()
+def delete_report(report_id):
+    viewer = _user()
+    if not viewer or not viewer.is_currently_active() or viewer.account_status != "approved":
+        return _error("Active user not found", 403)
+    report = _sales_reports().filter_by(id=report_id).first()
+    if not report:
+        return _error("Sales report not found", 404)
+    active_assignment = get_active_assignment(viewer.id)
+    management_assignment = _sales_management_assignment(viewer, active_assignment)
+    if not is_system_admin(viewer) and not management_assignment:
+        return _error("Only Sales & Marketing managers can delete registration records.", 403)
+    if (
+        not is_system_admin(viewer)
+        and management_assignment.organizational_role != "general_manager"
+        and (
+            not active_assignment
+            or _normalize_department_name(report.department)
+            != _normalize_department_name(active_assignment.department_name)
+        )
+    ):
+        return _error("Reports outside your active department are read-only", 403)
+    report_id_value = report.id
+    agent_name = report.agent_name
+    db.session.add(AuditLog(
+        actor_id=viewer.id,
+        action="sales_report_deleted",
+        entity="SalesDailyReport",
+        entity_id=str(report_id_value),
+        event_metadata={"agent_name": agent_name},
+    ))
+    db.session.delete(report)
+    db.session.commit()
+    return jsonify({
+        "data": {"id": report_id_value},
+        "error": None,
+        "message": "Sales report deleted.",
+    })
+
+
 @sales_bp.get("/reports/template")
 @jwt_required()
 def report_template():
@@ -731,7 +1324,9 @@ def export_reports():
     viewer = _user()
     if not viewer or not viewer.is_active:
         return _error("Active user not found", 403)
-    query = _scope_sales_reports(_sales_reports(), viewer)
+    query = _scope_sales_reports(_sales_reports(), viewer).filter(
+        SalesDailyReport.archived_at.is_(None)
+    )
     try:
         for key, column, comparison in (
             ("from", SalesDailyReport.date_visited, ">="),
@@ -768,7 +1363,9 @@ def export_reports_xlsx():
     viewer = _user()
     if not viewer or not viewer.is_active:
         return _error("Active user not found", 403)
-    query = _scope_sales_reports(_sales_reports(), viewer)
+    query = _scope_sales_reports(_sales_reports(), viewer).filter(
+        SalesDailyReport.archived_at.is_(None)
+    )
     try:
         for key, column, comparison in (
             ("from", SalesDailyReport.date_visited, ">="),
@@ -799,15 +1396,7 @@ def export_reports_xlsx():
 
 
 def _read_report_upload(uploaded):
-    """Read bounded, tabular CSV/XLSX report imports without partially saving rows."""
-    try:
-        uploaded.stream.seek(0, 2)
-        size = uploaded.stream.tell()
-        uploaded.stream.seek(0)
-    except (AttributeError, OSError):
-        size = 0
-    if size > 10 * 1024 * 1024:
-        raise ValueError("Uploads are limited to 10 MB")
+    """Read tabular CSV/XLSX report imports without partially saving rows."""
     filename = (uploaded.filename or "").lower()
     if filename.endswith(".csv"):
         return list(csv.DictReader(io.TextIOWrapper(
@@ -848,8 +1437,6 @@ def _read_report_upload(uploaded):
                         else:
                             values.append(value)
                     result.append(dict(zip(headers, values)))
-                    if len(result) > 500:
-                        break
             return result
         finally:
             workbook.close()
@@ -888,7 +1475,7 @@ def _report_import_owner(importer, row):
         query = query.filter(User.id.in_(_sales_employee_ids_for_manager(importer, assignment)))
     elif not assignment and not (
         is_system_admin(importer)
-        or (is_hr_admin(importer) and can(importer, "sales_reports.write"))
+        or (is_system_admin(importer) and can(importer, "sales_reports.write"))
     ):
         query = query.filter(User.id == importer.id)
     target = query.first()
@@ -912,8 +1499,6 @@ def import_reports():
         return _error(str(error), 422)
     except (UnicodeDecodeError, csv.Error, zipfile.BadZipFile):
         return _error("The CSV or Excel file could not be read. Use the supplied template.", 422)
-    if len(rows) > 500:
-        return _error("Uploads are limited to 500 rows", 422)
     created = []
     errors = []
     for index, row in enumerate(rows, start=2):
@@ -932,6 +1517,19 @@ def import_reports():
         return jsonify({"data": {"created": 0, "errors": errors}, "error": {"message": "CSV validation failed"}}), 422
     db.session.add_all(created)
     db.session.flush()
+    for row_index, report in enumerate(created, start=2):
+        appointment_error = _sync_report_appointment(report)
+        if appointment_error:
+            db.session.rollback()
+            status = 409 if (
+                "already has an appointment" in appointment_error
+                or "approved leave" in appointment_error
+                or "no longer active" in appointment_error
+            ) else 422
+            return jsonify({
+                "data": {"created": 0, "errors": [{"row": row_index, "message": appointment_error}]},
+                "error": {"message": "Appointment validation failed"},
+            }), status
     db.session.add_all([
         AuditLog(
             actor_id=employee.id,
@@ -975,6 +1573,7 @@ def list_report_recovery_follow_ups():
                 "employee_name": report.employee.full_name if report.employee else None,
                 "client_name": report.business_owner_name or report.agent_name,
                 "agent_name": report.agent_name,
+                "has_contact_phone": bool(report.contact_phone),
                 "customer_type": report.customer_type,
                 "date_visited": report.date_visited.isoformat() if report.date_visited else None,
                 "due_date": follow_up.get("due_date"),
@@ -1079,6 +1678,578 @@ def update_report_recovery_follow_up(report_id):
     })
 
 
+@sales_bp.get("/appointments/reminder-settings")
+@jwt_required()
+def get_sales_appointment_reminder_settings():
+    viewer = _user()
+    if not viewer or not viewer.is_currently_active() or viewer.account_status != "approved":
+        return _error("Active user not found", 403)
+    settings = _appointment_reminder_settings()
+    return jsonify({
+        "data": {
+            "default_send_time": (
+                settings.default_send_time.strftime("%H:%M")
+                if settings
+                else DEFAULT_SALES_APPOINTMENT_REMINDER_TIME.strftime("%H:%M")
+            ),
+            "allow_representative_custom_reminders": (
+                settings.allow_representative_custom_reminders if settings else True
+            ),
+            "notifications_enabled": settings.notifications_enabled if settings else True,
+            "timezone": "Africa/Nairobi",
+        },
+        "error": None,
+    })
+
+
+@sales_bp.patch("/appointments/reminder-settings")
+@jwt_required()
+def update_sales_appointment_reminder_settings():
+    viewer = _user()
+    if (
+        not viewer
+        or not viewer.is_currently_active()
+        or viewer.account_status != "approved"
+        or not is_system_admin(viewer)
+    ):
+        return _error("Only a System Administrator can update appointment reminder settings", 403)
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _error("A JSON request body is required")
+    if not any(
+        key in payload
+        for key in (
+            "default_send_time",
+            "allow_representative_custom_reminders",
+            "notifications_enabled",
+        )
+    ):
+        return _error("At least one appointment reminder setting is required", 422)
+
+    send_time = None
+    if "default_send_time" in payload:
+        try:
+            send_time = time.fromisoformat(str(payload.get("default_send_time") or ""))
+        except ValueError:
+            return _error("Choose a valid default reminder time in 24-hour format", 422)
+        if send_time.tzinfo is not None:
+            return _error("Reminder time must use East Africa local time", 422)
+        if send_time.second or send_time.microsecond:
+            return _error("Reminder time must use whole minutes", 422)
+
+    boolean_settings = (
+        "allow_representative_custom_reminders",
+        "notifications_enabled",
+    )
+    if any(
+        key in payload and not isinstance(payload[key], bool)
+        for key in boolean_settings
+    ):
+        return _error("Appointment reminder settings must be true or false", 422)
+
+    settings = _appointment_reminder_settings()
+    if not settings:
+        settings = SalesAppointmentReminderSetting(
+            id=1,
+            default_send_time=DEFAULT_SALES_APPOINTMENT_REMINDER_TIME,
+            allow_representative_custom_reminders=True,
+            notifications_enabled=True,
+        )
+        db.session.add(settings)
+    if send_time is not None and settings.default_send_time != send_time:
+        settings.default_send_time = send_time
+        pending_appointments = SalesAppointment.query.filter(
+            SalesAppointment.status.in_(SALES_APPOINTMENT_ACTIVE_STATUSES),
+            SalesAppointment.archived_at.is_(None),
+            SalesAppointment.custom_reminder_at_utc.is_(None),
+            SalesAppointment.reminder_status.in_({"pending", "queued", "failed"}),
+        ).all()
+        for appointment in pending_appointments:
+            _cancel_pending_appointment_deliveries(
+                appointment,
+                "Default appointment reminder time changed",
+            )
+            appointment.reminder_status = "pending"
+            appointment.reminder_claimed_at = None
+            appointment.reminder_last_error = None
+    for key in boolean_settings:
+        if key in payload:
+            setattr(settings, key, payload[key])
+    db.session.add(AuditLog(
+        actor_id=viewer.id,
+        action="sales_appointment_reminder_settings_updated",
+        entity="SalesAppointmentReminderSetting",
+        entity_id="1",
+        event_metadata={
+            "default_send_time": settings.default_send_time.strftime("%H:%M"),
+            "allow_representative_custom_reminders": (
+                settings.allow_representative_custom_reminders
+            ),
+            "notifications_enabled": settings.notifications_enabled,
+        },
+    ))
+    settings.updated_by_id = viewer.id
+    db.session.commit()
+    return jsonify({
+        "data": {
+            "default_send_time": settings.default_send_time.strftime("%H:%M"),
+            "allow_representative_custom_reminders": (
+                settings.allow_representative_custom_reminders
+            ),
+            "notifications_enabled": settings.notifications_enabled,
+            "timezone": "Africa/Nairobi",
+        },
+        "error": None,
+        "message": "Appointment reminder settings updated.",
+    })
+
+
+@sales_bp.patch("/reports/<int:report_id>/appointment")
+@jwt_required()
+def update_report_appointment(report_id):
+    viewer = _user()
+    if not viewer or not viewer.is_currently_active() or viewer.account_status != "approved":
+        return _error("Active user not found", 403)
+    report = _scope_sales_reports(_sales_reports(), viewer).filter_by(id=report_id).first()
+    if not report:
+        return _error("Sales report not found in your permitted scope", 404)
+    report_data = dict(report.report_data or {})
+    if report.outcome != "appointment" and report_data.get("interest_next_step") != "appointment":
+        return _error("Appointment actions are only available for appointment reports", 422)
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _error("A JSON request body is required")
+    status = payload.get("status")
+    if status not in {"scheduled", "rescheduled", "completed", "cancelled"}:
+        return _error(
+            "Appointment status must be scheduled, rescheduled, completed, or cancelled",
+            422,
+        )
+    appointment = report.appointment
+    administrator = is_system_admin(viewer)
+    if "custom_reminder_at" in payload:
+        settings = _appointment_reminder_settings()
+        if (
+            not administrator
+            and settings
+            and not settings.allow_representative_custom_reminders
+        ):
+            return _error(
+                "Sales representatives cannot change reminder times right now",
+                403,
+            )
+        if status not in SALES_APPOINTMENT_ACTIVE_STATUSES:
+            return _error("Custom reminder times are only available for active appointments", 422)
+        if not administrator and viewer.id != report.employee_id:
+            return _error("Only the assigned representative or a System Administrator can change this reminder", 403)
+        if (
+            appointment
+            and appointment.reminder_schedule_override_by == "system_admin"
+            and not administrator
+        ):
+            return _error("This reminder time was set by a System Administrator", 403)
+    if status in {"scheduled", "rescheduled"}:
+        appointment_date_value = payload.get("appointment_date", report_data.get("appointment_date"))
+        appointment_time_value = payload.get("appointment_time", report_data.get("appointment_time"))
+        try:
+            start_at_utc, end_at_utc = _appointment_interval(
+                appointment_date_value,
+                appointment_time_value,
+            )
+        except ValueError as error:
+            return _error(str(error), 422)
+        channel = str(
+            payload.get("channel")
+            or report_data.get("appointment_channel")
+            or "in_person"
+        ).strip().lower()
+        if channel not in {"in_person", "virtual"}:
+            return _error("Appointment channel must be in_person or virtual", 422)
+        meeting_link = str(
+            payload.get("meeting_link")
+            or report_data.get("appointment_meeting_link")
+            or ""
+        ).strip()
+        if channel == "virtual":
+            parsed_link = urlparse(meeting_link)
+            if parsed_link.scheme not in {"http", "https"} or not parsed_link.netloc:
+                return _error("A valid meeting link is required for virtual appointments", 422)
+        else:
+            meeting_link = ""
+        availability_error = _appointment_availability_error(
+            report.employee_id,
+            start_at_utc,
+            end_at_utc,
+            exclude_report_id=report.id,
+        )
+        if availability_error:
+            conflict = (
+                "already has an appointment" in availability_error
+                or "approved leave" in availability_error
+                or "no longer active" in availability_error
+            )
+            return _error(availability_error, 409 if conflict else 422)
+        if not report.business_owner_name or not report.contact_phone:
+            return _error("Appointments require the business owner's name and contact phone", 422)
+        employee = db.session.get(User, report.employee_id)
+        previous_start_at_utc = appointment.start_at_utc if appointment else None
+        time_changed = previous_start_at_utc != start_at_utc
+        if (
+            "custom_reminder_at" in payload
+            and appointment
+            and appointment.reminder_status == "sent"
+            and not time_changed
+        ):
+            try:
+                requested_reminder_at = _appointment_reminder_time_value(
+                    payload.get("custom_reminder_at"),
+                    appointment,
+                )
+            except ValueError as error:
+                return _error(str(error), 422)
+            if requested_reminder_at != appointment.custom_reminder_at_utc:
+                return _error(
+                    "A reminder has already been sent. Reschedule the appointment before changing its reminder time.",
+                    409,
+                )
+        if not appointment:
+            appointment = SalesAppointment(
+                report=report,
+                employee_id=report.employee_id,
+                client_name=report.business_owner_name,
+                business_name=report.agent_name,
+                client_phone=report.contact_phone,
+                representative_name=employee.full_name,
+                representative_phone=employee.phone_number or employee.contact_phone,
+                start_at_utc=start_at_utc,
+                end_at_utc=end_at_utc,
+                timezone_name="Africa/Nairobi",
+                channel=channel,
+                location=report.business_location,
+                meeting_link=meeting_link or None,
+                reminder_status="pending",
+            )
+            db.session.add(appointment)
+            time_changed = True
+        else:
+            if time_changed:
+                _cancel_pending_appointment_deliveries(
+                    appointment,
+                    "Appointment was rescheduled",
+                )
+                appointment.start_at_utc = start_at_utc
+                appointment.end_at_utc = end_at_utc
+                appointment.reminder_status = "pending"
+                appointment.reminder_claimed_at = None
+                appointment.reminder_sent_at = None
+                appointment.reminder_attempts = 0
+                appointment.reminder_last_error = None
+            if time_changed or status == "rescheduled" or appointment.status in {
+                "cancelled",
+                "completed",
+            }:
+                appointment.approval_status = "pending"
+                appointment.approval_decided_by_id = None
+                appointment.approval_decided_at = None
+                appointment.approval_rejection_reason = None
+            appointment.client_name = report.business_owner_name
+            appointment.business_name = report.agent_name
+            appointment.client_phone = report.contact_phone
+            appointment.representative_name = employee.full_name
+            appointment.representative_phone = employee.phone_number or employee.contact_phone
+            appointment.channel = channel
+            appointment.location = report.business_location
+            appointment.meeting_link = meeting_link or None
+        if "custom_reminder_at" in payload:
+            try:
+                custom_reminder_at = _appointment_reminder_time_value(
+                    payload.get("custom_reminder_at"),
+                    appointment,
+                )
+            except ValueError as error:
+                return _error(str(error), 422)
+            if custom_reminder_at and custom_reminder_at >= appointment.start_at_utc:
+                return _error("The reminder must be scheduled before the appointment starts", 422)
+            if custom_reminder_at != appointment.custom_reminder_at_utc:
+                appointment.custom_reminder_at_utc = custom_reminder_at
+                appointment.reminder_schedule_override_by = (
+                    "system_admin" if custom_reminder_at and administrator
+                    else "representative" if custom_reminder_at
+                    else None
+                )
+                _cancel_pending_appointment_deliveries(
+                    appointment,
+                    "Appointment reminder time changed",
+                )
+                appointment.reminder_status = "pending"
+                appointment.reminder_claimed_at = None
+                appointment.reminder_sent_at = None
+                appointment.reminder_attempts = 0
+                appointment.reminder_last_error = None
+        elif (
+            appointment.custom_reminder_at_utc
+            and appointment.custom_reminder_at_utc >= appointment.start_at_utc
+        ):
+            if appointment.reminder_schedule_override_by == "system_admin":
+                return _error(
+                    "The administrator-set reminder is after the new appointment time. Ask an administrator to update it.",
+                    422,
+                )
+            appointment.custom_reminder_at_utc = None
+            appointment.reminder_schedule_override_by = None
+        status = "rescheduled" if time_changed or status == "rescheduled" else "scheduled"
+        appointment.status = status
+        report_data["appointment_date"] = _date(appointment_date_value).isoformat()
+        report_data["appointment_time"] = time.fromisoformat(
+            str(appointment_time_value)
+        ).strftime("%H:%M")
+        report_data["appointment_channel"] = channel
+        if meeting_link:
+            report_data["appointment_meeting_link"] = meeting_link
+        else:
+            report_data.pop("appointment_meeting_link", None)
+    elif appointment:
+        appointment.status = status
+        appointment.reminder_status = "cancelled"
+        appointment.reminder_claimed_at = None
+        SalesAppointmentReminderDelivery.query.filter(
+            SalesAppointmentReminderDelivery.appointment_id == appointment.id,
+            SalesAppointmentReminderDelivery.status.in_(
+                {"queued", "processing", "failed"}
+            ),
+        ).update(
+            {"status": "cancelled", "last_error": f"Appointment {status}"},
+            synchronize_session=False,
+        )
+    report_data["appointment_status"] = status
+    report.report_data = report_data
+    report.updated_by_id = viewer.id
+    db.session.add(AuditLog(
+        actor_id=viewer.id,
+        action="sales_appointment_updated",
+        entity="SalesDailyReport",
+        entity_id=str(report.id),
+        event_metadata={
+            "appointment_status": status,
+            "appointment_start_at_utc": (
+                appointment.start_at_utc.isoformat() + "Z"
+                if appointment and appointment.start_at_utc
+                else None
+            ),
+            "custom_reminder_at_utc": (
+                appointment.custom_reminder_at_utc.isoformat() + "Z"
+                if appointment and appointment.custom_reminder_at_utc
+                else None
+            ),
+            "reminder_schedule_override_by": (
+                appointment.reminder_schedule_override_by if appointment else None
+            ),
+        },
+    ))
+    db.session.commit()
+    return jsonify({"data": report.to_dict(), "error": None, "message": "Appointment updated."})
+
+
+@sales_bp.post("/reports/<int:report_id>/appointment/approval")
+@jwt_required()
+def decide_sales_appointment(report_id):
+    viewer = _user()
+    if not viewer or not viewer.is_currently_active() or viewer.account_status != "approved":
+        return _error("Active user not found", 403)
+    assignment = _sales_management_assignment(viewer)
+    if not assignment and not is_system_admin(viewer):
+        return _error(
+            "Only a Sales Team Leader, Department Manager, or General Manager can decide appointment approvals",
+            403,
+        )
+    report = _scope_sales_reports(_sales_reports(), viewer).filter_by(id=report_id).first()
+    if not report:
+        return _error("Sales report not found in your permitted scope", 404)
+    appointment = (
+        SalesAppointment.query.filter_by(report_id=report.id)
+        .with_for_update()
+        .first()
+    )
+    if not appointment:
+        return _error("Appointment not found", 404)
+    if appointment.archived_at is not None:
+        return _error("Archived appointments cannot be approved or rejected", 409)
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or payload.get("decision") not in {"approved", "rejected"}:
+        return _error("Decision must be approved or rejected", 422)
+    decision = payload["decision"]
+    rejection_reason = str(payload.get("rejection_reason") or "").strip()
+
+    now = datetime.utcnow()
+    if auto_approve_sales_appointment_if_due(appointment, now):
+        db.session.add(
+            AuditLog(
+                actor_id=None,
+                action="sales_appointment_auto_approved",
+                entity="SalesAppointment",
+                entity_id=str(appointment.id),
+                channel="SYSTEM",
+                event_metadata={"start_at_utc": appointment.start_at_utc.isoformat()},
+            )
+        )
+        db.session.commit()
+        return _error(
+            "This appointment was automatically approved at its scheduled start time",
+            409,
+        )
+    if appointment.status not in {"scheduled", "rescheduled"}:
+        return _error("Only scheduled appointments can be approved or rejected", 409)
+    if appointment.approval_status != "pending":
+        return _error(
+            f"This appointment has already been {appointment.approval_status}",
+            409,
+        )
+    if decision == "rejected" and not rejection_reason:
+        return _error("A reason is required when rejecting an appointment", 422)
+    if len(rejection_reason) > 1000:
+        return _error("The rejection reason must be 1000 characters or fewer", 422)
+
+    appointment.approval_status = decision
+    appointment.approval_decided_by_id = viewer.id
+    appointment.approval_decided_at = now
+    appointment.approval_rejection_reason = (
+        rejection_reason if decision == "rejected" else None
+    )
+    report.updated_by_id = viewer.id
+    db.session.add(
+        AuditLog(
+            actor_id=viewer.id,
+            action=f"sales_appointment_{decision}",
+            entity="SalesAppointment",
+            entity_id=str(appointment.id),
+            event_metadata={
+                "report_id": report.id,
+                "rejection_reason": appointment.approval_rejection_reason,
+            },
+        )
+    )
+    db.session.commit()
+    return jsonify({
+        "data": report.to_dict(),
+        "error": None,
+        "message": f"Appointment {decision}.",
+    })
+
+
+@sales_bp.patch("/reports/<int:report_id>/appointment/archive")
+@jwt_required()
+def archive_sales_appointment(report_id):
+    viewer = _user()
+    if not viewer or not viewer.is_currently_active() or viewer.account_status != "approved":
+        return _error("Active user not found", 403)
+    if not _sales_management_assignment(viewer) and not is_system_admin(viewer):
+        return _error(
+            "Only a Sales Team Leader, Department Manager, or General Manager can archive appointments",
+            403,
+        )
+    report = _scope_sales_reports(_sales_reports(), viewer).filter_by(id=report_id).first()
+    if not report or not report.appointment:
+        return _error("Appointment not found in your permitted scope", 404)
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("archived"), bool):
+        return _error("Choose whether to archive or restore the appointment", 422)
+
+    appointment = report.appointment
+    now = datetime.utcnow()
+    if payload["archived"]:
+        appointment.archived_at = now
+        appointment.reminder_status = "cancelled"
+        appointment.reminder_claimed_at = None
+        SalesAppointmentReminderDelivery.query.filter(
+            SalesAppointmentReminderDelivery.appointment_id == appointment.id,
+            SalesAppointmentReminderDelivery.status.in_({"queued", "processing", "failed"}),
+        ).update(
+            {"status": "cancelled", "last_error": "Appointment archived"},
+            synchronize_session=False,
+        )
+    else:
+        appointment.archived_at = None
+        if appointment.status in SALES_APPOINTMENT_ACTIVE_STATUSES:
+            appointment.reminder_status = "pending"
+            appointment.reminder_sent_at = None
+            appointment.reminder_claimed_at = None
+            appointment.reminder_attempts = 0
+            appointment.reminder_last_error = None
+    report.updated_by_id = viewer.id
+    db.session.add(AuditLog(
+        actor_id=viewer.id,
+        action="sales_appointment_archived" if payload["archived"] else "sales_appointment_restored",
+        entity="SalesDailyReport",
+        entity_id=str(report.id),
+        event_metadata={"appointment_id": appointment.id},
+    ))
+    db.session.commit()
+    return jsonify({"data": report.to_dict(), "error": None})
+
+
+@sales_bp.patch("/reports/<int:report_id>/referral-follow-up")
+@jwt_required()
+def update_report_referral_follow_up(report_id):
+    viewer = _user()
+    if not viewer or not viewer.is_currently_active() or viewer.account_status != "approved":
+        return _error("Active user not found", 403)
+    report = _scope_sales_reports(_sales_reports(), viewer).filter_by(id=report_id).first()
+    if not report:
+        return _error("Sales report not found in your permitted scope", 404)
+    report_data = dict(report.report_data or {})
+    if not _has_report_referral(report_data):
+        return _error("Referral follow-up is only available when a referral was provided", 422)
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _error("A JSON request body is required")
+    status = payload.get("status")
+    if status not in {"open", "completed"}:
+        return _error("Referral follow-up status must be open or completed", 422)
+    notes = payload.get("notes", "")
+    if not isinstance(notes, str) or len(notes) > 1000:
+        return _error("notes must be text no longer than 1000 characters", 422)
+    due_date_value = payload.get("due_date")
+    if due_date_value:
+        try:
+            due_date = _date(due_date_value)
+        except (TypeError, ValueError):
+            return _error("due_date must use YYYY-MM-DD format", 422)
+        if not due_date:
+            return _error("due_date must use YYYY-MM-DD format", 422)
+        due_date_value = due_date.isoformat()
+    existing_follow_up = report_data.get("referral_follow_up")
+    if not isinstance(existing_follow_up, dict):
+        existing_follow_up = {}
+    existing_notes = existing_follow_up.get("notes")
+    if not isinstance(existing_notes, str):
+        existing_notes = ""
+    follow_up = {
+        **existing_follow_up,
+        "status": status,
+        "due_date": due_date_value or existing_follow_up.get(
+            "due_date", (date.today() + timedelta(days=7)).isoformat()
+        ),
+        "notes": notes.strip() or existing_notes,
+        "updated_at": datetime.utcnow().isoformat(),
+    }
+    if status == "completed":
+        follow_up["completed_at"] = datetime.utcnow().isoformat()
+    else:
+        follow_up.pop("completed_at", None)
+    report_data["referral_follow_up"] = follow_up
+    report.report_data = report_data
+    report.updated_by_id = viewer.id
+    db.session.add(AuditLog(
+        actor_id=viewer.id,
+        action="sales_referral_follow_up_updated",
+        entity="SalesDailyReport",
+        entity_id=str(report.id),
+        event_metadata={"referral_follow_up_status": status},
+    ))
+    db.session.commit()
+    return jsonify({"data": report.to_dict(), "error": None, "message": "Referral follow-up updated."})
+
+
 TELESALES_RESPONSES = {
     "new",
     "interested",
@@ -1088,6 +2259,74 @@ TELESALES_RESPONSES = {
     "registered",
     "unreachable",
     "wrong_number",
+}
+TELESALES_OUTCOME_GROUPS = (
+    ("POSITIVE_INTERESTED", "Positive / Interested", (
+        ("agreed_signed_up_immediately", "Agreed / signed up immediately", "interested"),
+        ("requested_follow_up_visit", "Requested follow-up visit / physical appointment / field agent visit", "interested"),
+        ("requested_whatsapp_brochures", "Requested brochures / details via WhatsApp", "interested"),
+        ("promised_to_consult_partners", "Promised to consult business partners", "interested"),
+        ("asked_time_to_think_callback", "Asked for time to think and promised callback", "interested"),
+        ("already_onboarded_by_another_rep", "Existing customer already onboarded by another representative", "registered"),
+    )),
+    ("REACHABILITY_ISSUES", "Reachability Issues", (
+        ("unreachable_phone_off", "Unreachable (phone off / out of coverage)", "unreachable"),
+        ("no_answer_rang_out", "No answer (rang out)", "unreachable"),
+        ("straight_to_voicemail", "Straight to voicemail", "unreachable"),
+        ("busy_engaged", "Busy / engaged on every attempt", "unreachable"),
+        ("network_call_drop", "Network / call drop mid-pitch", "unreachable"),
+        ("invalid_disconnected_number", "Invalid or disconnected number", "wrong_number"),
+        ("wrong_number_changed", "Wrong number (changed number)", "wrong_number"),
+    )),
+    ("TIMING_AVAILABILITY", "Timing & Availability", (
+        ("callback_later_customer_queue", "Callback later (attending long customer queue)", "appointment"),
+        ("callback_tomorrow_reconciliation", "Callback tomorrow (end-of-day float reconciliation)", "appointment"),
+        ("callback_evening_serving_clients", "Callback in evening (busy serving clients)", "appointment"),
+        ("on_leave_shop_temporarily_closed", "On leave / shop temporarily closed", "appointment"),
+    )),
+    ("BUSINESS_QUALIFICATION_BARRIERS", "Business & Qualification Barriers", (
+        ("out_of_business_permanently_closed", "Out of business / permanently closed", "not_interested"),
+        ("business_too_slow", "Business too slow for new products", "not_interested"),
+        ("winding_down_operations", "Winding down operations", "not_interested"),
+        ("cannot_afford_onboarding", "Cannot afford onboarding fees / float requirements", "not_interested"),
+        ("lacks_licensing_documentation", "Lacks required licensing / documentation", "not_interested"),
+    )),
+    ("COMPETITOR_POLICY_AUTHORITY", "Competitor & Policy / Authority", (
+        ("using_competitor_satisfied", "Using competing service and satisfied", "not_interested"),
+        ("not_decision_maker", "Not decision-maker (referred to shop owner)", "interested"),
+        ("attendant_forbidden_promotions", "Attendant forbidden from taking promotional calls", "not_interested"),
+    )),
+    ("NEGATIVE_HOSTILE_REJECTION", "Negative, Hostile & Rejection", (
+        ("flatly_declined", "Flatly declined (no reason)", "not_interested"),
+        ("hung_up", "Hung up immediately / mid-sentence", "not_interested"),
+        ("furious_no_contact", "Furious - told us not to contact again", "not_interested"),
+        ("requested_do_not_call", "Requested Do-Not-Call list", "not_interested"),
+        ("skeptical_scam", "Skeptical / accused us of a scam", "not_interested"),
+        ("complained_past_service", "Complained about past bad customer service", "not_interested"),
+        ("hostile_demanded_source", "Hostile — demanded source of contact", "not_interested"),
+        ("requested_official_email", "Requested official email proposal first", "interested"),
+        ("language_barrier_swahili", "Language barrier — requested callback in Swahili", "appointment"),
+    )),
+)
+TELESALES_OUTCOMES = {
+    value: {
+        "category": category,
+        "category_label": category_label,
+        "label": label,
+        "response": response,
+    }
+    for category, category_label, outcomes in TELESALES_OUTCOME_GROUPS
+    for value, label, response in outcomes
+}
+POSITIVE_TELESALES_OUTCOMES = {
+    value
+    for value, outcome in TELESALES_OUTCOMES.items()
+    if outcome["category"] == "POSITIVE_INTERESTED"
+}
+DO_NOT_CONTACT_OUTCOMES = {
+    "furious_no_contact",
+    "requested_do_not_call",
+    "hostile_demanded_source",
 }
 LEGACY_LEAD_STATUSES = {
     "new", "contacted", "no_answer", "callback_requested",
@@ -1119,11 +2358,105 @@ def _normalize_telesales_response(value):
     return normalized if normalized in TELESALES_RESPONSES else None
 
 
+def _normalize_telesales_outcome(value):
+    if not isinstance(value, str):
+        return None
+    normalized = "_".join(
+        value.strip().casefold().replace("&", "and").replace("/", " ").split()
+    )
+    return normalized if normalized in TELESALES_OUTCOMES else None
+
+
+def _find_duplicate_sales_lead(agent_number, phone_number, exclude_id=None):
+    duplicate_query = SalesLead.query.filter(or_(
+        func.lower(SalesLead.mpesa_agent_number) == (agent_number or "").strip().lower(),
+        func.lower(SalesLead.phone_number) == (phone_number or "").strip().lower(),
+    ))
+    if exclude_id is not None:
+        duplicate_query = duplicate_query.filter(SalesLead.id != exclude_id)
+    if not agent_number:
+        duplicate_query = duplicate_query.filter(
+            func.lower(SalesLead.phone_number) == (phone_number or "").strip().lower()
+        )
+    return duplicate_query.order_by(SalesLead.id.asc()).first()
+
+
+def _eligible_for_telesales(lead):
+    return (
+        lead.approval_status == "APPROVED"
+        and lead.operational_status == "OPERATIONAL"
+        and lead.registration_status == "NOT_REGISTERED"
+        and not lead.is_archived
+        and not lead.is_do_not_contact
+    )
+
+
+def _ingest_daily_report_lead(report):
+    employee = _sales_employee_query().filter(User.id == report.employee_id).first()
+    phone_number = (report.contact_phone or "").strip()
+    if not employee:
+        return None, "not_sales_representative"
+    if not phone_number:
+        return None, "missing_contact_phone"
+    if _find_duplicate_sales_lead(report.agent_number, phone_number):
+        return None, "duplicate"
+
+    report_data = report.report_data or {}
+    business_name = (
+        report_data.get("business_name")
+        or report_data.get("company_name")
+        or None
+    )
+    assignment = get_active_assignment(employee.id)
+    auto_approved = bool(
+        is_system_admin(employee)
+        or (assignment and assignment.organizational_role in {
+            "general_manager",
+            "department_manager",
+            "team_leader",
+        })
+    )
+    lead = SalesLead(
+        lead_name=report.agent_name,
+        business_name=business_name,
+        company_name=business_name,
+        director_name=report.business_owner_name,
+        phone_number=phone_number,
+        location=report.business_location,
+        business_location=report.business_location,
+        head_office_location=report.business_location,
+        mpesa_agent_name=report.agent_name,
+        mpesa_agent_number=report.agent_number,
+        mpesa_store_number=report.store_number,
+        source="DAILY_REPORT_AUTO",
+        department_id=employee.department_id,
+        assigned_to_id=employee.id,
+        created_by_id=employee.id,
+        approval_status="APPROVED" if auto_approved else "PENDING_APPROVAL",
+        approval_reviewer_id=employee.id if auto_approved else None,
+        approval_reviewed_at=datetime.utcnow() if auto_approved else None,
+    )
+    db.session.add(lead)
+    db.session.flush()
+    db.session.add(AuditLog(
+        actor_id=employee.id,
+        action="sales_lead_ingested_from_daily_report",
+        entity="SalesLead",
+        entity_id=str(lead.id),
+        event_metadata={
+            "report_id": report.id,
+            "source": lead.source,
+            "approval_status": lead.approval_status,
+        },
+    ))
+    return lead, "created"
+
+
 def _lead_manager_scope(viewer):
     assignment = _sales_management_assignment(viewer)
     if assignment:
         return assignment
-    if is_system_admin(viewer) or (is_hr_admin(viewer) and can(viewer, "sales_reports.view")):
+    if is_system_admin(viewer) or (is_system_admin(viewer) and can(viewer, "sales_reports.view")):
         return "org"
     return None
 
@@ -1157,6 +2490,7 @@ def _employee_lead_history_query(viewer):
 
 def _filter_sales_leads(query):
     """Apply validated, scope-preserving filters to lead records."""
+    query = query.filter(SalesLead.approval_status == "APPROVED")
     parsed_dates = {}
     for key, operator in (("from", ">="), ("to", "<=")):
         value = request.args.get(key)
@@ -1198,7 +2532,8 @@ def _filter_sales_leads(query):
 SALES_LEAD_EXPORT_FIELDS = [
     "Business Name", "Head Office Location", "Director's Name", "Phone Number",
     "M-Pesa Agent Name", "M-Pesa Agent Number", "M-Pesa Store Number",
-    "Lead ID", "Lead Status", "Assigned Representative", "Call Attempts", "Last Response",
+    "Lead ID", "Approval Status", "Operational Status", "Registration Status",
+    "Do Not Contact", "Lead Status", "Assigned Representative", "Call Attempts", "Last Response",
     "Last Contact Date", "Last Contact Day", "Last Contact Time",
     "Last Contacted By", "Last Call Notes", "Reason for Decline",
     "Appointment Date and Time", "Registration Status", "Missing Documents",
@@ -1233,6 +2568,10 @@ def _sales_lead_export_rows(leads):
             "M-Pesa Agent Number": lead.mpesa_agent_number or "",
             "M-Pesa Store Number": lead.mpesa_store_number or "",
             "Lead ID": lead.id,
+            "Approval Status": lead.approval_status,
+            "Operational Status": lead.operational_status,
+            "Registration Status": lead.registration_status or "",
+            "Do Not Contact": bool(lead.is_do_not_contact),
             "Lead Status": (
                 _normalize_telesales_response(lead.status) or lead.status
             ),
@@ -1272,12 +2611,37 @@ def _sales_lead_export_rows(leads):
     return rows
 
 
+def _normalize_uploaded_sales_phone(value):
+    if isinstance(value, bool):
+        phone = str(value)
+    elif isinstance(value, float):
+        phone = str(int(value)) if isfinite(value) and value.is_integer() else str(value)
+    elif isinstance(value, int):
+        phone = str(value)
+    else:
+        phone = str(value or "").strip()
+    digits = re.sub(r"\D", "", phone)
+    if re.fullmatch(r"[17]\d{8}", digits):
+        return f"0{digits}"
+    return phone
+
+
 def _sales_lead_from_csv_row(row, employee):
-    row = {
-        "".join(character for character in str(key or "").strip().lower() if character.isalnum()):
-        ("" if value is None else str(value).strip())
-        for key, value in row.items()
-    }
+    normalized_row = {}
+    phone_columns = {"phonenumber", "phone", "contact", "primarycontactnumber"}
+    for key, value in row.items():
+        normalized_key = "".join(
+            character
+            for character in str(key or "").strip().lower()
+            if character.isalnum()
+        )
+        if normalized_key in phone_columns:
+            normalized_row[normalized_key] = _normalize_uploaded_sales_phone(value)
+        else:
+            normalized_row[normalized_key] = (
+                "" if value is None else str(value).strip()
+            )
+    row = normalized_row
 
     def first(*keys):
         return next((row[key] for key in keys if row.get(key)), "")
@@ -1358,28 +2722,53 @@ def import_sales_leads():
         rows = _read_sales_lead_upload(uploaded)
     except (UnicodeDecodeError, csv.Error, ValueError):
         return _error("The lead file could not be read. Upload a valid CSV or Excel .xlsx file.", 422)
-    if not rows or len(rows) > 500:
-        return _error("Lead uploads must contain between 1 and 500 data rows", 422)
-    leads, errors = [], []
+    if not rows:
+        return _error(
+            "The template has no lead rows. Add at least one lead below the header before uploading.",
+            422,
+        )
+    leads, errors, duplicates = [], [], []
+    seen_agent_numbers = set()
+    seen_phone_numbers = set()
     for row_number, row in enumerate(rows, start=2):
         try:
-            leads.append(_sales_lead_from_csv_row(row, uploader))
+            lead = _sales_lead_from_csv_row(row, uploader)
         except ValueError as error:
             errors.append({"row": row_number, "message": str(error)})
+            continue
+        agent_number = (lead.mpesa_agent_number or "").strip().casefold()
+        phone_number = (lead.phone_number or "").strip().casefold()
+        with db.session.no_autoflush:
+            duplicate = _find_duplicate_sales_lead(
+                lead.mpesa_agent_number,
+                lead.phone_number,
+            )
+        duplicate_in_upload = bool(
+            (agent_number and agent_number in seen_agent_numbers)
+            or (phone_number and phone_number in seen_phone_numbers)
+        )
+        if duplicate or duplicate_in_upload:
+            duplicates.append({
+                "row": row_number,
+                "agent_number": lead.mpesa_agent_number,
+                "phone_number": lead.phone_number,
+                "existing_agent_id": duplicate.id if duplicate else None,
+            })
+            continue
+        lead.approval_status = "APPROVED"
+        lead.approval_reviewer_id = uploader.id
+        lead.approval_reviewed_at = datetime.utcnow()
+        leads.append(lead)
+        if agent_number:
+            seen_agent_numbers.add(agent_number)
+        if phone_number:
+            seen_phone_numbers.add(phone_number)
     if errors:
         return jsonify({"data": {"created": 0, "errors": errors}, "error": {"message": "Lead-list validation failed"}}), 422
 
     distribution_requested = str(request.form.get("distribute_evenly", "")).lower() in {"true", "1", "yes"}
     manager_scope = _lead_manager_scope(uploader)
-    allowed_ids = (
-        _sales_employee_query().filter(
-            User.is_active.is_(True),
-            User.is_archived.is_(False),
-            User.is_deleted.is_(False),
-        ).with_entities(User.id)
-        if manager_scope == "org" or manager_scope.organizational_role == "general_manager"
-        else _sales_employee_ids_for_manager(uploader, manager_scope)
-    )
+    allowed_ids = _sales_employee_ids_for_distribution(uploader, manager_scope)
     employees = _sales_employee_query().filter(User.id.in_(allowed_ids)).order_by(
         User.full_name, User.id
     ).all()
@@ -1414,10 +2803,229 @@ def import_sales_leads():
     ])
     db.session.commit()
     return jsonify({
-        "data": {"created": len(leads), "assigned": len(leads) if distribution_requested else 0, "errors": []},
+        "data": {
+            "created": len(leads),
+            "assigned": len(leads) if distribution_requested else 0,
+            "errors": [],
+            "duplicates": duplicates,
+        },
         "error": None,
-        "message": f"Imported {len(leads)} leads" + (" and distributed them evenly." if distribution_requested else "."),
+        "message": (
+            f"Imported {len(leads)} leads"
+            + (" and distributed them evenly." if distribution_requested else ".")
+            + (f" Skipped {len(duplicates)} duplicate rows." if duplicates else "")
+        ),
     }), 201
+
+
+@sales_bp.get("/leads/capabilities")
+@jwt_required()
+def sales_lead_capabilities():
+    viewer = _user()
+    manager_scope = _lead_manager_scope(viewer) if viewer else None
+    manager_assignment = _sales_management_assignment(viewer) if viewer else None
+    return jsonify({
+        "data": {
+            "can_manage": bool(manager_scope),
+            "can_archive": bool(manager_scope),
+            "can_send_sms": bool(
+                viewer
+                and not manager_scope
+                and _sales_employee_query().filter(User.id == viewer.id).first()
+            ),
+            "can_permanently_delete": bool(
+                manager_assignment
+                and manager_assignment.organizational_role == "general_manager"
+            ),
+        },
+        "error": None,
+    })
+
+
+@sales_bp.get("/leads/template.xlsx")
+@jwt_required()
+def download_sales_lead_template():
+    viewer = _user()
+    if not viewer or not _lead_manager_scope(viewer):
+        return _error("Only Sales & Marketing managers can download the import template.", 403)
+    headers = [
+        "Business Name",
+        "Head Office Location",
+        "Director's Name",
+        "Phone Number",
+        "M-Pesa Agent Name",
+        "M-Pesa Agent Number",
+        "M-Pesa Store Number",
+    ]
+    return Response(
+        _xlsx_bytes([], headers=headers),
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=okoa-telesales-agent-template.xlsx"},
+    )
+
+
+@sales_bp.post("/leads")
+@jwt_required()
+def create_sales_lead():
+    creator = _user()
+    if not creator or not creator.is_currently_active() or creator.account_status != "approved":
+        return _error("Active user not found", 403)
+    manager_scope = _lead_manager_scope(creator)
+    is_sales_rep = bool(
+        _sales_employee_query().filter(User.id == creator.id).first()
+    )
+    if not manager_scope and not is_sales_rep:
+        return _error("Only Sales & Marketing staff can add M-Pesa agents.", 403)
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _error("A JSON request body is required.", 422)
+
+    field_aliases = {
+        "business_name": ("business_name", "company_name"),
+        "agent_name": ("agent_name", "mpesa_agent_name"),
+        "agent_number": ("agent_number", "mpesa_agent_number"),
+        "store_number": ("store_number", "mpesa_store_number"),
+        "head_office_location": ("head_office_location",),
+        "directors_name": ("directors_name", "director_name"),
+        "phone_number": ("phone_number",),
+    }
+    values = {}
+    limits = {
+        "business_name": 160,
+        "agent_name": 160,
+        "agent_number": 80,
+        "store_number": 80,
+        "head_office_location": 240,
+        "directors_name": 160,
+        "phone_number": 40,
+    }
+    for field, aliases in field_aliases.items():
+        value = next((payload.get(alias) for alias in aliases if alias in payload), "")
+        if not isinstance(value, str):
+            return _error(f"{field} must be text.", 422)
+        value = value.strip()
+        if len(value) > limits[field]:
+            return _error(f"{field} must not exceed {limits[field]} characters.", 422)
+        values[field] = value
+    if not values["phone_number"] or not (
+        values["business_name"] or values["agent_name"] or values["directors_name"]
+    ):
+        return _error(
+            "A phone number and a business, agent, or director name are required.",
+            422,
+        )
+    if not values["agent_number"]:
+        return _error("An M-Pesa agent number is required.", 422)
+
+    duplicate = _find_duplicate_sales_lead(
+        values["agent_number"],
+        values["phone_number"],
+    )
+    if duplicate:
+        return _error(
+            f"This agent number or phone number already belongs to agent {duplicate.id}.",
+            409,
+        )
+
+    auto_approved = bool(manager_scope)
+    now = datetime.utcnow()
+    lead = SalesLead(
+        lead_name=values["directors_name"] or values["agent_name"] or values["business_name"],
+        business_name=values["business_name"] or None,
+        company_name=values["business_name"] or None,
+        director_name=values["directors_name"] or None,
+        phone_number=values["phone_number"],
+        head_office_location=values["head_office_location"] or None,
+        location=values["head_office_location"] or None,
+        mpesa_agent_name=values["agent_name"] or None,
+        mpesa_agent_number=values["agent_number"] or None,
+        mpesa_store_number=values["store_number"] or None,
+        department_id=creator.department_id,
+        assigned_to_id=creator.id if not manager_scope else None,
+        created_by_id=creator.id,
+        approval_status="APPROVED" if auto_approved else "PENDING_APPROVAL",
+        approval_reviewer_id=creator.id if auto_approved else None,
+        approval_reviewed_at=now if auto_approved else None,
+    )
+    db.session.add(lead)
+    db.session.flush()
+    db.session.add(AuditLog(
+        actor_id=creator.id,
+        action="sales_lead_created",
+        entity="SalesLead",
+        entity_id=str(lead.id),
+        event_metadata={"approval_status": lead.approval_status},
+    ))
+    db.session.commit()
+    return jsonify({"data": lead.to_dict(), "error": None}), 201
+
+
+@sales_bp.get("/leads/approval-queue")
+@jwt_required()
+def sales_lead_approval_queue():
+    manager = _user()
+    manager_scope = _lead_manager_scope(manager) if manager else None
+    if not manager_scope:
+        return _error("The approval queue is available to Sales & Marketing managers.", 403)
+    query = _lead_query_for(manager, manager_scope).filter(
+        SalesLead.approval_status == "PENDING_APPROVAL",
+        SalesLead.is_archived.is_(False),
+    ).options(
+        selectinload(SalesLead.call_logs).joinedload(SalesCallLog.contacted_by),
+    )
+    leads = query.order_by(SalesLead.created_at.asc(), SalesLead.id.asc()).limit(1000).all()
+    rows = []
+    for lead in leads:
+        row = lead.to_dict()
+        row["can_send_sms"] = bool(
+            not manager_scope
+            and lead.assigned_to_id == viewer.id
+            and _eligible_for_telesales(lead)
+        )
+        rows.append(row)
+    return jsonify({"data": rows, "error": None})
+
+
+@sales_bp.patch("/leads/<int:lead_id>/approval")
+@jwt_required()
+def review_sales_lead_approval(lead_id):
+    reviewer = _user()
+    manager_scope = _lead_manager_scope(reviewer) if reviewer else None
+    if not manager_scope:
+        return _error("Only Sales & Marketing managers can review agent entries.", 403)
+    lead = _lead_query_for(reviewer, manager_scope).filter_by(
+        id=lead_id,
+        is_archived=False,
+        approval_status="PENDING_APPROVAL",
+    ).first()
+    if not lead:
+        return _error("Pending agent entry not found in your permitted Sales scope.", 404)
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or payload.get("decision") not in {"approve", "reject"}:
+        return _error("Choose approve or reject for this entry.", 422)
+    decision = payload["decision"]
+    review_notes = payload.get("notes", "")
+    if not isinstance(review_notes, str) or len(review_notes) > 1000:
+        return _error("Review notes must be text of at most 1000 characters.", 422)
+    now = datetime.utcnow()
+    lead.approval_status = "APPROVED" if decision == "approve" else "REJECTED"
+    lead.approval_reviewer_id = reviewer.id
+    lead.approval_reviewed_at = now
+    lead.updated_by_id = reviewer.id
+    lead.updated_at = now
+    if decision == "reject":
+        lead.outcome_reason = review_notes.strip() or "Rejected by Sales & Marketing management"
+    action = "sales_lead_approved" if decision == "approve" else "sales_lead_rejected"
+    db.session.add(AuditLog(
+        actor_id=reviewer.id,
+        action=action,
+        entity="SalesLead",
+        entity_id=str(lead.id),
+        event_metadata={"notes": review_notes.strip() or None},
+    ))
+    db.session.commit()
+    return jsonify({"data": lead.to_dict(), "error": None})
 
 
 @sales_bp.get("/leads")
@@ -1431,6 +3039,7 @@ def list_sales_leads():
     if include_archived and not manager_scope:
         return _error("Only managers can view archived leads.", 403)
     query = _lead_query_for(viewer, manager_scope) if manager_scope else _employee_lead_history_query(viewer)
+    query = query.filter(SalesLead.approval_status == "APPROVED")
     query = query.options(
         selectinload(SalesLead.call_logs).joinedload(SalesCallLog.contacted_by),
         selectinload(SalesLead.registration).joinedload(SalesRegistration.registered_by),
@@ -1441,7 +3050,16 @@ def list_sales_leads():
     except ValueError as error:
         return _error(str(error), 422)
     leads = query.order_by(SalesLead.created_at.desc(), SalesLead.id.desc()).limit(1000).all()
-    return jsonify({"data": [lead.to_dict() for lead in leads], "error": None})
+    rows = []
+    for lead in leads:
+        row = lead.to_dict()
+        row["can_send_sms"] = bool(
+            not manager_scope
+            and lead.assigned_to_id == viewer.id
+            and _eligible_for_telesales(lead)
+        )
+        rows.append(row)
+    return jsonify({"data": rows, "error": None})
 
 
 @sales_bp.get("/leads/export.csv")
@@ -1528,15 +3146,211 @@ def sales_lead_assignees():
     manager_scope = _lead_manager_scope(viewer) if viewer else None
     if not manager_scope:
         return _error("Lead allocation is available to Sales & Marketing managers.", 403)
-    ids = (
-        _sales_employee_query()
-        .filter(User.is_active.is_(True), User.is_archived.is_(False), User.is_deleted.is_(False))
-        .with_entities(User.id)
-        if manager_scope == "org" or manager_scope.organizational_role == "general_manager"
-        else _sales_employee_ids_for_manager(viewer, manager_scope)
-    )
+    ids = _sales_employee_ids_for_distribution(viewer, manager_scope)
     employees = _sales_employee_query().filter(User.id.in_(ids)).order_by(User.full_name, User.id).all()
     return jsonify({"data": [{"id": user.id, "full_name": user.full_name} for user in employees], "error": None})
+
+
+def _sales_sms_campaign_dict(campaign):
+    return {
+        "id": campaign.id,
+        "name": campaign.name,
+        "message_template": campaign.message_template,
+        "status": campaign.status,
+        "scheduled_at": campaign.scheduled_at.isoformat() if campaign.scheduled_at else None,
+        "timezone_name": campaign.timezone_name,
+        "representative_id": campaign.representative_id,
+        "representative_name": campaign.representative_name,
+        "representative_phone": campaign.representative_phone,
+        "recipient_count": campaign.recipient_count,
+        "sent_count": campaign.sent_count,
+        "failed_count": campaign.failed_count,
+        "created_at": campaign.created_at.isoformat() if campaign.created_at else None,
+        "completed_at": campaign.completed_at.isoformat() if campaign.completed_at else None,
+    }
+
+
+def _sales_sms_campaign_for_employee(viewer, campaign_id):
+    return SalesLeadSmsCampaign.query.filter_by(
+        id=campaign_id,
+        created_by_id=viewer.id,
+    ).first()
+
+
+def _parse_sales_sms_scheduled_at(value):
+    if value in (None, ""):
+        return None
+    if not isinstance(value, str):
+        raise ValueError("scheduled_at must be an ISO-8601 datetime")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as error:
+        raise ValueError("scheduled_at must be an ISO-8601 datetime") from error
+    timezone_zone = ZoneInfo("Africa/Nairobi")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone_zone)
+    return parsed.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _personalize_sales_lead_sms(template, lead, representative):
+    values = {
+        "business_name": lead.company_name or lead.business_name or lead.lead_name,
+        "representative_name": representative.full_name,
+        "representative_phone": representative.phone_number or representative.contact_phone,
+    }
+    message = template
+    for key, value in values.items():
+        message = message.replace("{{" + key + "}}", str(value or ""))
+    return message
+
+
+@sales_bp.route("/leads/sms/campaigns", methods=["GET", "POST"])
+@jwt_required()
+def sales_lead_sms_campaigns():
+    viewer = _user()
+    if (
+        not viewer
+        or not viewer.is_currently_active()
+        or viewer.account_status != "approved"
+        or _lead_manager_scope(viewer)
+    ):
+        return _error("Active Sales representative not found.", 403)
+    representative = _sales_employee_query().filter(
+        User.id == viewer.id,
+        User.is_active.is_(True),
+        User.is_archived.is_(False),
+        User.is_deleted.is_(False),
+    ).first()
+    if not representative:
+        return _error("Lead messaging is available to active Sales representatives.", 403)
+
+    if request.method == "GET":
+        campaigns = SalesLeadSmsCampaign.query.filter_by(
+            created_by_id=viewer.id,
+        ).order_by(
+            SalesLeadSmsCampaign.created_at.desc(),
+            SalesLeadSmsCampaign.id.desc(),
+        ).limit(50).all()
+        return jsonify({"data": [_sales_sms_campaign_dict(row) for row in campaigns], "error": None})
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return _error("A JSON request body is required.", 422)
+    lead_ids = payload.get("lead_ids")
+    if (
+        not isinstance(lead_ids, list)
+        or not lead_ids
+        or len(lead_ids) > 5000
+        or any(not isinstance(value, int) or isinstance(value, bool) or value < 1 for value in lead_ids)
+        or len(set(lead_ids)) != len(lead_ids)
+    ):
+        return _error("lead_ids must contain up to 5,000 unique positive integers.", 422)
+    representative_phone = representative.phone_number or representative.contact_phone
+    if not representative_phone:
+        return _error("Your Sales profile has no contact phone number.", 422)
+
+    message_template = str(
+        payload.get("message_template") or DEFAULT_SALES_LEAD_SMS_TEMPLATE
+    ).strip()
+    if not message_template or len(message_template) > 3000:
+        return _error("The SMS message must contain between 1 and 3,000 characters.", 422)
+    unknown_placeholders = sorted(
+        set(re.findall(r"{{([^{}]+)}}", message_template))
+        - SALES_LEAD_SMS_PLACEHOLDERS
+    )
+    if unknown_placeholders:
+        return _error("Unsupported message placeholders: " + ", ".join(unknown_placeholders), 422)
+    try:
+        scheduled_at = _parse_sales_sms_scheduled_at(payload.get("scheduled_at"))
+    except ValueError as error:
+        return _error(str(error), 422)
+    now = datetime.utcnow()
+    if scheduled_at and scheduled_at <= now:
+        return _error("scheduled_at must be in the future.", 422)
+
+    leads = SalesLead.query.filter(
+        SalesLead.id.in_(lead_ids),
+        SalesLead.assigned_to_id == viewer.id,
+        SalesLead.approval_status == "APPROVED",
+        SalesLead.is_archived.is_(False),
+    ).all()
+    if len(leads) != len(lead_ids):
+        return _error(
+            "You can only send messages to leads currently assigned to you.",
+            403,
+        )
+    if any(not _eligible_for_telesales(lead) for lead in leads):
+        return _error(
+            "Only approved, operational, unregistered leads not on the do-not-contact list can receive SMS.",
+            422,
+        )
+
+    campaign = SalesLeadSmsCampaign(
+        name=str(payload.get("name") or f"Sales SMS {now:%Y-%m-%d %H:%M}").strip()[:160],
+        message_template=message_template,
+        status="SCHEDULED" if scheduled_at else "QUEUED",
+        scheduled_at=scheduled_at,
+        timezone_name="Africa/Nairobi",
+        representative_id=viewer.id,
+        representative_name=representative.full_name,
+        representative_phone=representative_phone,
+        recipient_count=len(leads),
+        created_by_id=viewer.id,
+    )
+    db.session.add(campaign)
+    db.session.flush()
+    db.session.add_all([
+        SalesLeadSmsDelivery(
+            campaign_id=campaign.id,
+            lead_id=lead.id,
+            recipient_name=lead.director_name or lead.lead_name,
+            business_name=lead.company_name or lead.business_name or lead.lead_name,
+            phone_number=lead.phone_number,
+            message=_personalize_sales_lead_sms(
+                message_template,
+                lead,
+                representative,
+            ),
+            status="PENDING",
+        )
+        for lead in leads
+    ])
+    db.session.commit()
+    return jsonify({"data": _sales_sms_campaign_dict(campaign), "error": None}), 202
+
+
+@sales_bp.get("/leads/sms/campaigns/<int:campaign_id>/deliveries")
+@jwt_required()
+def sales_lead_sms_campaign_deliveries(campaign_id):
+    viewer = _user()
+    if (
+        not viewer
+        or _lead_manager_scope(viewer)
+        or not _sales_employee_query().filter(User.id == viewer.id).first()
+    ):
+        return _error("Lead messaging is available to Sales & Marketing representatives.", 403)
+    campaign = _sales_sms_campaign_for_employee(viewer, campaign_id)
+    if not campaign:
+        return _error("SMS campaign not found.", 404)
+    deliveries = SalesLeadSmsDelivery.query.filter_by(
+        campaign_id=campaign.id
+    ).order_by(SalesLeadSmsDelivery.id.asc()).all()
+    return jsonify({
+        "data": [{
+            "id": delivery.id,
+            "recipient_name": delivery.recipient_name,
+            "business_name": delivery.business_name,
+            "phone_number": delivery.phone_number,
+            "status": delivery.status,
+            "provider_reference": delivery.provider_reference,
+            "error_message": delivery.error_message,
+            "attempts": delivery.attempts,
+            "queued_at": delivery.queued_at.isoformat() if delivery.queued_at else None,
+            "sent_at": delivery.sent_at.isoformat() if delivery.sent_at else None,
+            "completed_at": delivery.completed_at.isoformat() if delivery.completed_at else None,
+        } for delivery in deliveries],
+        "error": None,
+    })
 
 
 @sales_bp.get("/leads/analytics")
@@ -1562,6 +3376,17 @@ def sales_lead_analytics():
         employee_id = int(employee_value) if employee_value else None
         if employee_id is not None and employee_id < 1:
             raise ValueError
+        location_filter = (request.args.get("location") or "").strip()
+        response_filter = (request.args.get("status") or "").strip().lower()
+        outcome_filter = (request.args.get("outcome") or "").strip()
+        if response_filter and response_filter not in TELESALES_RESPONSES:
+            return _error("Choose a supported telesales response filter.", 422)
+        if outcome_filter and (
+            outcome_filter not in TELESALES_OUTCOMES
+            and outcome_filter not in TELESALES_RESPONSES
+            and outcome_filter not in {category for category, _, _ in TELESALES_OUTCOME_GROUPS}
+        ):
+            return _error("Choose a supported telesales outcome filter.", 422)
         if employee_id is not None and not manager_scope and employee_id != viewer.id:
             return _error("You may only view your own telesales analytics.", 403)
     except (TypeError, ValueError):
@@ -1572,8 +3397,12 @@ def sales_lead_analytics():
         if manager_scope
         else _employee_lead_history_query(viewer)
     )
+    scope_query = scope_query.filter(SalesLead.approval_status == "APPROVED")
     scoped_ids = scope_query.with_entities(SalesLead.id)
-    lead_query = SalesLead.query.filter(SalesLead.id.in_(scoped_ids), SalesLead.is_archived.is_(False))
+    lead_query = SalesLead.query.filter(
+        SalesLead.id.in_(scoped_ids),
+        SalesLead.is_archived.is_(False),
+    )
     if employee_id and manager_scope:
         lead_query = lead_query.filter(SalesLead.assigned_to_id == employee_id)
     elif not manager_scope:
@@ -1582,6 +3411,13 @@ def sales_lead_analytics():
         lead_query = lead_query.filter(SalesLead.created_at >= datetime.combine(from_date, time.min))
     if to_date:
         lead_query = lead_query.filter(SalesLead.created_at <= datetime.combine(to_date, time.max))
+    if location_filter:
+        pattern = f"%{location_filter}%"
+        lead_query = lead_query.filter(or_(
+            SalesLead.location.ilike(pattern),
+            SalesLead.business_location.ilike(pattern),
+            SalesLead.head_office_location.ilike(pattern),
+        ))
     leads = lead_query.options(selectinload(SalesLead.assignee)).all()
 
     call_query = SalesCallLog.query.join(SalesLead, SalesCallLog.lead_id == SalesLead.id).filter(
@@ -1591,21 +3427,52 @@ def sales_lead_analytics():
         call_query = call_query.filter(SalesCallLog.contact_date >= from_date)
     if to_date:
         call_query = call_query.filter(SalesCallLog.contact_date <= to_date)
+    if response_filter:
+        if response_filter == "new":
+            call_query = call_query.filter(
+                SalesCallLog.response.in_({"new", "new_or_existing"})
+            )
+        else:
+            call_query = call_query.filter(SalesCallLog.response == response_filter)
+    if location_filter:
+        pattern = f"%{location_filter}%"
+        call_query = call_query.filter(or_(
+            SalesLead.location.ilike(pattern),
+            SalesLead.business_location.ilike(pattern),
+            SalesLead.head_office_location.ilike(pattern),
+        ))
+    if outcome_filter:
+        call_query = call_query.filter(or_(
+            SalesCallLog.outcome_detail == outcome_filter,
+            SalesCallLog.response == outcome_filter,
+            SalesCallLog.outcome_category == outcome_filter,
+        ))
     if employee_id and manager_scope:
         call_query = call_query.filter(SalesCallLog.contacted_by_user_id == employee_id)
     elif not manager_scope:
         call_query = call_query.filter(SalesCallLog.contacted_by_user_id == viewer.id)
     calls = call_query.options(
         joinedload(SalesCallLog.contacted_by),
+        joinedload(SalesCallLog.lead).joinedload(SalesLead.assignee),
     ).order_by(SalesCallLog.contact_datetime.desc()).all()
 
     statuses = {status: 0 for status in sorted(TELESALES_RESPONSES)}
     by_employee = {}
+    outcome_categories = {}
+    dispositions = {}
     reached_lead_ids = set()
     interested_responses = {"interested", "ready_to_register", "appointment"}
+    positive_follow_up_list = []
+    attempted_by_employee = {}
     for call in calls:
         response = _normalize_telesales_response(call.response) or call.response
         statuses[response] = statuses.get(response, 0) + 1
+        if call.outcome_category:
+            outcome_categories[call.outcome_category] = (
+                outcome_categories.get(call.outcome_category, 0) + 1
+            )
+        if call.outcome_detail:
+            dispositions[call.outcome_detail] = dispositions.get(call.outcome_detail, 0) + 1
         if call.reached:
             reached_lead_ids.add(call.lead_id)
         employee = by_employee.setdefault(call.contacted_by_user_id, {
@@ -1617,15 +3484,81 @@ def sales_lead_analytics():
             "complete_registrations": 0,
             "incomplete_registrations": 0,
             "responses": {response: 0 for response in sorted(TELESALES_RESPONSES)},
+            "outcome_categories": {},
+            "dispositions": {},
         })
         employee["call_attempts"] += 1
         employee["reached_calls"] += int(call.reached)
         employee["responses"][response] = employee["responses"].get(response, 0) + 1
+        if call.outcome_category:
+            employee["outcome_categories"][call.outcome_category] = (
+                employee["outcome_categories"].get(call.outcome_category, 0) + 1
+            )
+        if call.outcome_detail:
+            employee["dispositions"][call.outcome_detail] = (
+                employee["dispositions"].get(call.outcome_detail, 0) + 1
+            )
+        if call.lead and call.lead.assigned_to_id == call.contacted_by_user_id:
+            attempted_by_employee.setdefault(call.contacted_by_user_id, set()).add(call.lead_id)
+        if call.outcome_detail in POSITIVE_TELESALES_OUTCOMES and call.lead:
+            positive_follow_up_list.append({
+                "lead_id": call.lead_id,
+                "agent_name": call.lead.mpesa_agent_name or call.lead.lead_name,
+                "business_name": call.lead.company_name or call.lead.business_name,
+                "phone_number": call.lead.phone_number,
+                "assigned_rep_id": call.lead.assigned_to_id,
+                "assigned_rep_name": call.lead.assignee.full_name if call.lead.assignee else None,
+                "contacted_by_id": call.contacted_by_user_id,
+                "contacted_by_name": call.contacted_by.full_name if call.contacted_by else None,
+                "outcome_detail": call.outcome_detail,
+                "outcome_category": call.outcome_category,
+                "notes": call.notes,
+                "next_followup_at": call.next_followup_at.isoformat() if call.next_followup_at else None,
+                "contact_datetime": call.contact_datetime.isoformat() if call.contact_datetime else None,
+            })
+
+    representative_ids = (
+        _sales_employee_ids_for_manager(viewer, manager_scope)
+        if manager_scope
+        else [viewer.id]
+    )
+    representatives = _sales_employee_query().filter(
+        User.id.in_(representative_ids),
+        User.is_active.is_(True),
+        User.is_archived.is_(False),
+        User.is_deleted.is_(False),
+    )
+    if employee_id and manager_scope:
+        representatives = representatives.filter(User.id == employee_id)
+    for representative in representatives.all():
+        by_employee.setdefault(representative.id, {
+            "employee_id": representative.id,
+            "employee_name": representative.full_name,
+            "call_attempts": 0,
+            "reached_calls": 0,
+            "registered": 0,
+            "complete_registrations": 0,
+            "incomplete_registrations": 0,
+            "responses": {response: 0 for response in sorted(TELESALES_RESPONSES)},
+            "outcome_categories": {},
+            "dispositions": {},
+        })
 
     for row in by_employee.values():
         row["reachability_rate"] = (
             round(row["reached_calls"] * 100 / row["call_attempts"], 1)
             if row["call_attempts"] else 0
+        )
+        row["assigned_count"] = sum(
+            lead.assigned_to_id == row["employee_id"] for lead in leads
+        )
+        row["completion_percentage"] = (
+            round(
+                len(attempted_by_employee.get(row["employee_id"], set())) * 100
+                / row["assigned_count"],
+                1,
+            )
+            if row["assigned_count"] else 0
         )
 
     registrations_query = SalesRegistration.query.join(
@@ -1665,6 +3598,8 @@ def sales_lead_analytics():
             "complete_registrations": 0,
             "incomplete_registrations": 0,
             "responses": {response: 0 for response in sorted(TELESALES_RESPONSES)},
+            "outcome_categories": {},
+            "dispositions": {},
         })
         employee["registered"] += 1
         if registration.status == "COMPLETE":
@@ -1681,6 +3616,16 @@ def sales_lead_analytics():
     total_calls = len(calls)
     reached_calls = sum(call.reached for call in calls)
     assigned_leads = sum(lead.assigned_to_id is not None for lead in leads)
+    operational_status_counts = {"OPERATIONAL": 0, "OUT_OF_BUSINESS": 0}
+    agent_registration_counts = {"REGISTERED": 0, "NOT_REGISTERED": 0, "UNSET": 0}
+    for lead in leads:
+        operational_status_counts[lead.operational_status] = (
+            operational_status_counts.get(lead.operational_status, 0) + 1
+        )
+        registration_status = lead.registration_status or "UNSET"
+        agent_registration_counts[registration_status] = (
+            agent_registration_counts.get(registration_status, 0) + 1
+        )
     attempted_lead_ids = {call.lead_id for call in calls}
     interested_lead_ids = {
         call.lead_id for call in calls
@@ -1694,6 +3639,17 @@ def sales_lead_analytics():
             "call_attempts": total_calls,
             "reached_calls": reached_calls,
             "reachability_rate": round(reached_calls * 100 / total_calls, 1) if total_calls else 0,
+            "completion_percentage": (
+                round(len(attempted_lead_ids) * 100 / assigned_leads, 1)
+                if assigned_leads else 0
+            ),
+            "outcome_categories": outcome_categories,
+            "dispositions": dispositions,
+            "positive_follow_up_list": positive_follow_up_list,
+            "agent_status_metrics": {
+                "operational": operational_status_counts,
+                "registration": agent_registration_counts,
+            },
             "registration_counts": registration_counts,
             "incomplete_bottlenecks": [
                 {"reason": reason, "count": count}
@@ -1777,11 +3733,13 @@ def export_sales_lead_call_history():
 
     fields = [
         "event_id", "contact_date", "contact_day", "contact_time", "lead_id",
+        "mpesa_agent_id",
         "company_name", "director_name", "business_name", "phone_number",
         "head_office_location", "business_location", "mpesa_agent_name",
         "mpesa_agent_number", "mpesa_store_number", "assigned_rep",
-        "contacted_by_user_id", "contacted_by", "response", "reached",
-        "appointment_datetime", "reason_for_decline", "notes",
+        "contacted_by_user_id", "contacted_by", "response", "outcome_category",
+        "outcome_detail", "reached", "appointment_datetime", "next_followup_at",
+        "reason_for_decline", "notes",
     ]
     rows = []
     for event in events.order_by(SalesCallLog.contact_datetime.desc(), SalesCallLog.id.desc()).limit(10000).all():
@@ -1792,6 +3750,7 @@ def export_sales_lead_call_history():
             "contact_day": event.contact_day,
             "contact_time": event.contact_time,
             "lead_id": lead.id,
+            "mpesa_agent_id": event.mpesa_agent_id,
             "company_name": lead.company_name or "",
             "director_name": lead.director_name or lead.lead_name,
             "business_name": lead.business_name or "",
@@ -1805,8 +3764,11 @@ def export_sales_lead_call_history():
             "contacted_by_user_id": event.contacted_by_user_id,
             "contacted_by": event.contacted_by.full_name if event.contacted_by else "",
             "response": _normalize_telesales_response(event.response) or event.response,
+            "outcome_category": event.outcome_category or "",
+            "outcome_detail": event.outcome_detail or "",
             "reached": event.reached,
             "appointment_datetime": event.appointment_datetime.isoformat() if event.appointment_datetime else "",
+            "next_followup_at": event.next_followup_at.isoformat() if event.next_followup_at else "",
             "reason_for_decline": event.reason_for_decline or "",
             "notes": event.notes or "",
         })
@@ -1836,6 +3798,190 @@ def export_sales_lead_call_history():
     )
 
 
+@sales_bp.get("/leads/analytics/export")
+@jwt_required()
+def export_sales_lead_analytics():
+    viewer = _user()
+    manager_scope = _lead_manager_scope(viewer) if viewer else None
+    if (
+        not viewer
+        or not viewer.is_currently_active()
+        or viewer.account_status != "approved"
+        or (
+            not manager_scope
+            and not _sales_employee_query().filter(User.id == viewer.id).first()
+        )
+    ):
+        return _error("Telesales reports are available to Sales & Marketing employees and managers.", 403)
+    try:
+        from_value = request.args.get("from")
+        to_value = request.args.get("to")
+        from_date = date.fromisoformat(from_value) if from_value else None
+        to_date = date.fromisoformat(to_value) if to_value else None
+        if from_date and to_date and from_date > to_date:
+            return _error("'from' must not be after 'to'.", 422)
+        employee_value = request.args.get("employee_id")
+        employee_id = int(employee_value) if employee_value else None
+        if employee_id is not None and employee_id < 1:
+            raise ValueError
+    except (TypeError, ValueError):
+        return _error("Use ISO dates and a positive employee_id for analytics export.", 422)
+    if employee_id and not manager_scope and employee_id != viewer.id:
+        return _error("You may only export your own telesales report.", 403)
+
+    location = (request.args.get("location") or "").strip()
+    outcome_filter = (request.args.get("outcome") or "").strip()
+    if outcome_filter and (
+        outcome_filter not in TELESALES_OUTCOMES
+        and outcome_filter not in TELESALES_RESPONSES
+        and outcome_filter not in {category for category, _, _ in TELESALES_OUTCOME_GROUPS}
+    ):
+        return _error("Choose a supported telesales outcome filter.", 422)
+    scoped_leads = (
+        _lead_query_for(viewer, manager_scope)
+        if manager_scope
+        else _employee_lead_history_query(viewer)
+    ).filter(
+        SalesLead.approval_status == "APPROVED",
+        SalesLead.is_archived.is_(False),
+    )
+    if employee_id and manager_scope:
+        scoped_leads = scoped_leads.filter(SalesLead.assigned_to_id == employee_id)
+    if location:
+        pattern = f"%{location}%"
+        scoped_leads = scoped_leads.filter(or_(
+            SalesLead.location.ilike(pattern),
+            SalesLead.business_location.ilike(pattern),
+            SalesLead.head_office_location.ilike(pattern),
+        ))
+    scoped_ids = scoped_leads.with_entities(SalesLead.id)
+    calls_query = SalesCallLog.query.join(
+        SalesLead, SalesCallLog.lead_id == SalesLead.id
+    ).filter(SalesLead.id.in_(scoped_ids))
+    if from_date:
+        calls_query = calls_query.filter(SalesCallLog.contact_date >= from_date)
+    if to_date:
+        calls_query = calls_query.filter(SalesCallLog.contact_date <= to_date)
+    if employee_id:
+        calls_query = calls_query.filter(SalesCallLog.contacted_by_user_id == employee_id)
+    if not manager_scope:
+        calls_query = calls_query.filter(SalesCallLog.contacted_by_user_id == viewer.id)
+    if outcome_filter:
+        calls_query = calls_query.filter(or_(
+            SalesCallLog.outcome_detail == outcome_filter,
+            SalesCallLog.response == outcome_filter,
+            SalesCallLog.outcome_category == outcome_filter,
+        ))
+    calls = calls_query.options(
+        joinedload(SalesCallLog.contacted_by),
+    ).order_by(SalesCallLog.contact_datetime.desc()).limit(10000).all()
+
+    employees_query = _sales_employee_query().filter(User.account_status == "approved")
+    if manager_scope:
+        if manager_scope != "org" and manager_scope.organizational_role != "general_manager":
+            employees_query = employees_query.filter(
+                User.id.in_(_sales_employee_ids_for_manager(viewer, manager_scope))
+            )
+        if employee_id:
+            employees_query = employees_query.filter(User.id == employee_id)
+    else:
+        employees_query = employees_query.filter(User.id == viewer.id)
+    employees = employees_query.order_by(User.full_name, User.id).all()
+
+    metrics = {
+        employee.id: {
+            "Representative": employee.full_name,
+            "Assigned Agents": 0,
+            "Agents Contacted": 0,
+            "Calls Attempted": 0,
+            "Completion Percentage": 0,
+            "Reached Calls": 0,
+            "Positive Outcomes": 0,
+            "Outcomes by Category": {},
+            "Outcomes by Disposition": {},
+            "_agent_ids": set(),
+        }
+        for employee in employees
+    }
+    for call in calls:
+        row = metrics.get(call.contacted_by_user_id)
+        if not row:
+            continue
+        row["Calls Attempted"] += 1
+        row["Reached Calls"] += int(call.reached)
+        if call.lead_id:
+            row["_agent_ids"].add(call.lead_id)
+        if call.outcome_category:
+            categories = row["Outcomes by Category"]
+            categories[call.outcome_category] = categories.get(call.outcome_category, 0) + 1
+        if call.outcome_detail:
+            dispositions = row["Outcomes by Disposition"]
+            dispositions[call.outcome_detail] = dispositions.get(call.outcome_detail, 0) + 1
+            row["Positive Outcomes"] += int(
+                call.outcome_detail in POSITIVE_TELESALES_OUTCOMES
+            )
+
+    for employee_id_value, row in metrics.items():
+        assigned_query = scoped_leads.filter(SalesLead.assigned_to_id == employee_id_value)
+        row["Assigned Agents"] = assigned_query.count()
+        row["Agents Contacted"] = len(row.pop("_agent_ids"))
+        row["Completion Percentage"] = (
+            round(row["Agents Contacted"] * 100 / row["Assigned Agents"], 1)
+            if row["Assigned Agents"] else 0
+        )
+        row["Outcomes by Category"] = "; ".join(
+            f"{key}: {value}" for key, value in sorted(row["Outcomes by Category"].items())
+        )
+        row["Outcomes by Disposition"] = "; ".join(
+            f"{key}: {value}" for key, value in sorted(row["Outcomes by Disposition"].items())
+        )
+    rows = list(metrics.values())
+    total_assigned = sum(row["Assigned Agents"] for row in rows)
+    total_contacted = sum(row["Agents Contacted"] for row in rows)
+    total_calls = sum(row["Calls Attempted"] for row in rows)
+    total_reached = sum(row["Reached Calls"] for row in rows)
+    rows.append({
+        "Representative": "CONSOLIDATED TOTAL",
+        "Assigned Agents": total_assigned,
+        "Agents Contacted": total_contacted,
+        "Calls Attempted": total_calls,
+        "Completion Percentage": round(total_contacted * 100 / total_assigned, 1) if total_assigned else 0,
+        "Reached Calls": total_reached,
+        "Positive Outcomes": sum(row["Positive Outcomes"] for row in rows),
+        "Outcomes by Category": "",
+        "Outcomes by Disposition": "",
+    })
+    fields = [
+        "Representative", "Assigned Agents", "Agents Contacted", "Calls Attempted",
+        "Completion Percentage", "Reached Calls", "Positive Outcomes",
+        "Outcomes by Category", "Outcomes by Disposition",
+    ]
+    export_format = (request.args.get("format") or "xlsx").lower()
+    if export_format == "xlsx":
+        return Response(
+            _xlsx_bytes(rows, headers=fields),
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": "attachment; filename=telesales-performance.xlsx"},
+        )
+    if export_format == "pdf":
+        return Response(
+            _pdf_bytes(rows, fields, "Telesales Performance Report"),
+            mimetype="application/pdf",
+            headers={"Content-Disposition": "attachment; filename=telesales-performance.pdf"},
+        )
+    if export_format != "csv":
+        return _error("format must be csv, xlsx, or pdf.", 422)
+    output = io.StringIO()
+    writer = csv.DictWriter(output, fieldnames=fields)
+    writer.writeheader()
+    writer.writerows(rows)
+    return Response(
+        output.getvalue(),
+        mimetype="text/csv",
+        headers={"Content-Disposition": "attachment; filename=telesales-performance.csv"},
+    )
+
+
 @sales_bp.patch("/leads/<int:lead_id>/allocation")
 @jwt_required()
 def allocate_sales_lead(lead_id):
@@ -1846,18 +3992,14 @@ def allocate_sales_lead(lead_id):
     lead = _lead_query_for(manager, manager_scope).filter_by(id=lead_id).first()
     if not lead:
         return _error("Lead not found", 404)
+    if not _eligible_for_telesales(lead):
+        return _error("Only approved, operational, unregistered agents can be distributed.", 422)
     payload = request.get_json(silent=True) or {}
     try:
         employee_id = int(payload.get("employee_id"))
     except (TypeError, ValueError):
         return _error("employee_id must identify an active Sales & Marketing employee", 422)
-    allowed_ids = (
-        _sales_employee_query().filter(
-            User.is_active.is_(True), User.is_archived.is_(False), User.is_deleted.is_(False)
-        ).with_entities(User.id)
-        if manager_scope == "org" or manager_scope.organizational_role == "general_manager"
-        else _sales_employee_ids_for_manager(manager, manager_scope)
-    )
+    allowed_ids = _sales_employee_ids_for_distribution(manager, manager_scope)
     assignee = _sales_employee_query().filter(
         User.id == employee_id,
         User.id.in_(allowed_ids),
@@ -1874,8 +4016,6 @@ def allocate_sales_lead(lead_id):
     reason = (reason or "").strip()
     if len(reason) > 255:
         return _error("reason must be at most 255 characters", 422)
-    if before is not None and not reason:
-        return _error("A reason is required when reassigning a lead.", 422)
     lead.assigned_to_id = assignee.id
     lead.allocated_by_id = manager.id
     lead.allocated_at = datetime.utcnow()
@@ -1918,15 +4058,7 @@ def bulk_allocate_sales_leads():
     except (TypeError, ValueError):
         return _error("employee_id must identify an active Sales representative.", 422)
 
-    allowed_ids = (
-        _sales_employee_query().filter(
-            User.is_active.is_(True),
-            User.is_archived.is_(False),
-            User.is_deleted.is_(False),
-        ).with_entities(User.id)
-        if manager_scope == "org" or manager_scope.organizational_role == "general_manager"
-        else _sales_employee_ids_for_manager(manager, manager_scope)
-    )
+    allowed_ids = _sales_employee_ids_for_distribution(manager, manager_scope)
     assignee = _sales_employee_query().filter(
         User.id == employee_id,
         User.id.in_(allowed_ids),
@@ -1943,14 +4075,14 @@ def bulk_allocate_sales_leads():
     ).all()
     if len(leads) != len(lead_ids):
         return _error("One or more selected leads could not be found in your permitted scope.", 404)
+    if any(not _eligible_for_telesales(lead) for lead in leads):
+        return _error("Only approved, operational, unregistered agents can be distributed.", 422)
     reason = payload.get("reason")
     if reason is not None and not isinstance(reason, str):
         return _error("reason must be text", 422)
     reason = (reason or "").strip()
     if len(reason) > 255:
         return _error("reason must be at most 255 characters", 422)
-    if any(lead.assigned_to_id is not None for lead in leads) and not reason:
-        return _error("A reason is required when reassigning leads.", 422)
 
     now = datetime.utcnow()
     for lead in leads:
@@ -1985,22 +4117,32 @@ def distribute_sales_leads():
     manager_scope = _lead_manager_scope(manager) if manager else None
     if not manager_scope:
         return _error("Lead distribution is available to Sales & Marketing managers.", 403)
-    employee_query = _sales_employee_query().filter(
-        User.is_active.is_(True),
-        User.is_archived.is_(False),
-        User.is_deleted.is_(False),
-    )
-    if manager_scope != "org" and manager_scope.organizational_role != "general_manager":
-        employee_query = employee_query.filter(
-            User.id.in_(_sales_employee_ids_for_manager(manager, manager_scope))
-        )
-    employees = employee_query.order_by(User.full_name, User.id).all()
-    if not employees:
-        return _error("No active Sales representatives are available for distribution.", 422)
-
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return _error("A JSON request body is required.", 422)
+    employee_ids = payload.get("employee_ids")
+    if employee_ids is not None and (
+        not isinstance(employee_ids, list)
+        or not employee_ids
+        or len(employee_ids) > 500
+        or any(
+            not isinstance(value, int) or isinstance(value, bool) or value < 1
+            for value in employee_ids
+        )
+        or len(set(employee_ids)) != len(employee_ids)
+    ):
+        return _error("employee_ids must contain up to 500 unique positive integers.", 422)
+    employee_query = _sales_employee_query().filter(
+        User.id.in_(_sales_employee_ids_for_distribution(manager, manager_scope))
+    )
+    if employee_ids is not None:
+        employee_query = employee_query.filter(User.id.in_(employee_ids))
+    employees = employee_query.order_by(User.full_name, User.id).all()
+    if not employees:
+        return _error("No active Sales representatives are available for distribution.", 422)
+    if employee_ids is not None and len(employees) != len(employee_ids):
+        return _error("One or more selected representatives are outside your permitted Sales scope.", 403)
+
     lead_ids = payload.get("lead_ids")
     if lead_ids is not None:
         if (
@@ -2014,15 +4156,26 @@ def distribute_sales_leads():
         query = _lead_query_for(manager, manager_scope).filter(
             SalesLead.id.in_(set(lead_ids)),
             SalesLead.is_archived.is_(False),
+            SalesLead.approval_status == "APPROVED",
+            SalesLead.operational_status == "OPERATIONAL",
+            SalesLead.registration_status == "NOT_REGISTERED",
+            SalesLead.is_do_not_contact.is_(False),
         )
     else:
         query = _lead_query_for(manager, manager_scope).filter(
             SalesLead.assigned_to_id.is_(None),
             SalesLead.is_archived.is_(False),
+            SalesLead.approval_status == "APPROVED",
+            SalesLead.operational_status == "OPERATIONAL",
+            SalesLead.registration_status == "NOT_REGISTERED",
+            SalesLead.is_do_not_contact.is_(False),
         )
     leads = query.order_by(SalesLead.created_at, SalesLead.id).limit(1000).all()
     if lead_ids is not None and len(leads) != len(lead_ids):
-        return _error("One or more selected leads could not be found in your permitted scope.", 404)
+        return _error(
+            "Selected agents must be approved, operational, unregistered, and in your permitted scope.",
+            422,
+        )
     if not leads:
         return jsonify({"data": {"assigned": 0, "message": "No leads need distribution."}, "error": None})
 
@@ -2032,8 +4185,6 @@ def distribute_sales_leads():
     reason = (reason or "").strip()
     if len(reason) > 255:
         return _error("reason must be at most 255 characters", 422)
-    if any(lead.assigned_to_id is not None for lead in leads) and not reason:
-        return _error("A reason is required when reassigning leads.", 422)
 
     now = datetime.utcnow()
     for index, lead in enumerate(leads):
@@ -2063,36 +4214,56 @@ def distribute_sales_leads():
 
 
 def _create_sales_call(lead, actor, payload, response):
-    response = _normalize_telesales_response(response)
+    if not _eligible_for_telesales(lead):
+        return _error("This agent is not eligible for another telesales call.", 409)
+    outcome_detail = _normalize_telesales_outcome(payload.get("outcome_detail"))
+    outcome = TELESALES_OUTCOMES.get(outcome_detail) if outcome_detail else None
+    response = outcome["response"] if outcome else _normalize_telesales_response(response)
     if not response:
-        return _error("Choose one of the eight standard telesales responses.", 422)
+        return _error("Choose a supported telesales response or disposition.", 422)
+    if payload.get("outcome_detail") and not outcome_detail:
+        return _error("Choose a supported telesales outcome disposition.", 422)
 
     reason = payload.get("reason_for_decline")
-    if response == "not_interested" and not isinstance(reason, str):
+    if response == "not_interested" and not outcome_detail and not isinstance(reason, str):
         return _error("A decline reason is required when the prospect is not interested.", 422)
     reason = reason.strip() if isinstance(reason, str) else ""
-    if response == "not_interested" and not reason:
+    if response == "not_interested" and not outcome_detail and not reason:
         return _error("A decline reason is required when the prospect is not interested.", 422)
     if len(reason) > 500:
         return _error("Decline reason must not exceed 500 characters.", 422)
 
     appointment_datetime = None
-    appointment_value = payload.get("appointment_datetime")
-    if response == "appointment":
-        if not isinstance(appointment_value, str) or not appointment_value.strip():
-            return _error("Select an appointment date and time.", 422)
+    if (
+        payload.get("appointment_datetime")
+        and not payload.get("next_followup_at")
+        and response != "appointment"
+    ):
+        return _error("Appointment date and time are only valid for an appointment response.", 422)
+    followup_value = payload.get("next_followup_at") or payload.get("appointment_datetime")
+    if outcome_detail in {
+        "asked_time_to_think_callback",
+        "callback_later_customer_queue",
+        "callback_tomorrow_reconciliation",
+        "callback_evening_serving_clients",
+        "language_barrier_swahili",
+    } and not followup_value:
+        return _error("Select a date and time for the requested callback.", 422)
+    if followup_value:
+        if not isinstance(followup_value, str) or not followup_value.strip():
+            return _error("Next follow-up must be a valid ISO date and time.", 422)
         try:
             appointment_datetime = datetime.fromisoformat(
-                appointment_value.strip().replace("Z", "+00:00")
+                followup_value.strip().replace("Z", "+00:00")
             )
         except ValueError:
-            return _error("Appointment must be a valid ISO date and time.", 422)
+            return _error("Next follow-up must be a valid ISO date and time.", 422)
         if appointment_datetime.tzinfo:
             appointment_datetime = appointment_datetime.astimezone(timezone.utc).replace(tzinfo=None)
         if appointment_datetime <= datetime.utcnow():
-            return _error("Appointment date and time must be in the future.", 422)
-    elif appointment_value:
-        return _error("Appointment date and time are only valid for the Appointment response.", 422)
+            return _error("Next follow-up must be in the future.", 422)
+    elif response == "appointment":
+        return _error("Select an appointment date and time.", 422)
 
     notes = payload.get("notes", "")
     if not isinstance(notes, str) or len(notes) > 5000:
@@ -2102,7 +4273,7 @@ def _create_sales_call(lead, actor, payload, response):
     follow_up = None
     document_values = payload.get("registration_documents")
     incompleteness_reason = payload.get("reason_for_incompleteness")
-    if response == "registered":
+    if response == "registered" and outcome_detail != "already_onboarded_by_another_rep":
         if document_values is None:
             document_values = {}
         if (
@@ -2146,14 +4317,28 @@ def _create_sales_call(lead, actor, payload, response):
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     call = SalesCallLog(
         lead_id=lead.id,
+        mpesa_agent_id=lead.id,
         contacted_by_user_id=actor.id,
         contact_datetime=now,
         contact_date=now.date(),
         contact_day=now.strftime("%A"),
         contact_time=now.strftime("%H:%M:%S"),
         response=response,
+        outcome_category=(
+            outcome["category"] if outcome else {
+                "interested": "POSITIVE_INTERESTED",
+                "ready_to_register": "POSITIVE_INTERESTED",
+                "registered": "POSITIVE_INTERESTED",
+                "appointment": "TIMING_AVAILABILITY",
+                "unreachable": "REACHABILITY_ISSUES",
+                "wrong_number": "REACHABILITY_ISSUES",
+                "not_interested": "NEGATIVE_HOSTILE_REJECTION",
+            }.get(response, "POSITIVE_INTERESTED")
+        ),
+        outcome_detail=outcome_detail or response,
         reason_for_decline=reason or None,
         appointment_datetime=appointment_datetime,
+        next_followup_at=appointment_datetime,
         notes=notes.strip() or None,
         reached=response not in {"unreachable", "wrong_number"},
         created_at=now,
@@ -2168,6 +4353,17 @@ def _create_sales_call(lead, actor, payload, response):
     lead.notes = notes.strip() or None
     lead.callback_date = appointment_datetime.date() if appointment_datetime else None
     lead.callback_time = appointment_datetime.strftime("%H:%M") if appointment_datetime else None
+    if outcome_detail == "out_of_business_permanently_closed":
+        lead.operational_status = "OUT_OF_BUSINESS"
+        lead.registration_status = None
+    elif outcome_detail == "already_onboarded_by_another_rep":
+        lead.registration_status = "REGISTERED"
+    elif registration and registration.status == "COMPLETE":
+        lead.registration_status = "REGISTERED"
+    elif response == "registered":
+        lead.registration_status = "NOT_REGISTERED"
+    if outcome_detail in DO_NOT_CONTACT_OUTCOMES:
+        lead.is_do_not_contact = True
     if response == "wrong_number":
         lead.is_archived = True
         lead.archived_at = now
@@ -2202,6 +4398,15 @@ def _create_sales_call(lead, actor, payload, response):
             due_at=now + timedelta(days=1),
             task_type="registration_documents",
             notes=incompleteness_reason,
+        )
+    elif outcome_detail in POSITIVE_TELESALES_OUTCOMES:
+        follow_up = SalesFollowUp(
+            lead_id=lead.id,
+            call_log_id=call.id,
+            assigned_to_user_id=lead.assigned_to_id or actor.id,
+            due_at=appointment_datetime or now,
+            task_type="positive_follow_up",
+            notes=notes.strip() or outcome["label"],
         )
     if follow_up:
         db.session.add(follow_up)
@@ -2255,9 +4460,14 @@ def create_sales_call(lead_id):
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         return _error("A JSON request body is required.", 422)
-    response = _normalize_telesales_response(payload.get("response"))
+    detail = _normalize_telesales_outcome(payload.get("outcome_detail"))
+    response = (
+        TELESALES_OUTCOMES[detail]["response"]
+        if detail
+        else _normalize_telesales_response(payload.get("response"))
+    )
     if not response:
-        return _error("Choose one of the eight standard telesales responses.", 422)
+        return _error("Choose a supported telesales response or disposition.", 422)
     return _create_sales_call(lead, actor, payload, response)
 
 
@@ -2282,16 +4492,17 @@ def escalate_sales_lead(lead_id):
         return _error("A JSON request body is required.", 422)
     level = payload.get("level")
     if not isinstance(level, str):
-        return _error("Choose a group leader, department manager, or general manager.", 422)
+        return _error("Choose a Team Leader, Department Manager, or General Manager.", 422)
     role_by_level = {
         "group_leader": "team_leader",
+        "team_leader": "team_leader",
         "department_manager": "department_manager",
         "general_manager": "general_manager",
     }
     target_role = role_by_level.get(level)
     reason = payload.get("reason")
     if not target_role:
-        return _error("Choose a group leader, department manager, or general manager.", 422)
+        return _error("Choose a Team Leader, Department Manager, or General Manager.", 422)
     if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 2000:
         return _error("Provide an escalation reason of up to 2000 characters.", 422)
 
@@ -2399,10 +4610,13 @@ def edit_sales_lead_details(lead_id):
         "mpesa_store_number": ("mpesa_store_number", 80),
         "business_location": ("business_location", 240),
     }
-    if not set(payload).issubset(field_map):
-        return _error("Only lead contact and business details can be edited.", 422)
+    allowed_fields = set(field_map) | {"operational_status", "registration_status"}
+    if not set(payload).issubset(allowed_fields):
+        return _error("Only agent details and operational/registration statuses can be edited.", 422)
     updates = {}
     for key, value in payload.items():
+        if key in {"operational_status", "registration_status"}:
+            continue
         if not isinstance(value, str):
             return _error(f"{key} must be text.", 422)
         value = value.strip()
@@ -2413,19 +4627,56 @@ def edit_sales_lead_details(lead_id):
             return _error("Phone number is required.", 422)
         updates[column] = value or None
 
+    operational_status = payload.get("operational_status", lead.operational_status)
+    if operational_status not in {"OPERATIONAL", "OUT_OF_BUSINESS"}:
+        return _error("Choose OPERATIONAL or OUT_OF_BUSINESS.", 422)
+    registration_status = payload.get(
+        "registration_status",
+        lead.registration_status if lead.operational_status == "OPERATIONAL" else "NOT_REGISTERED",
+    )
+    if operational_status == "OUT_OF_BUSINESS":
+        if payload.get("registration_status") not in (None,):
+            return _error("Registration status cannot be set for an out-of-business agent.", 422)
+        registration_status = None
+    elif registration_status not in {"REGISTERED", "NOT_REGISTERED"}:
+        return _error("Choose REGISTERED or NOT_REGISTERED for an operational agent.", 422)
+
     company = updates.get("business_name", lead.business_name)
     director = updates.get("director_name", lead.director_name)
     phone = updates.get("phone_number", lead.phone_number)
     if not phone or not (company or director):
         return _error("A phone number and a business or director name are required.", 422)
-    before = {key: getattr(lead, column) for key, (column, _) in field_map.items() if key in payload}
+    agent_number = updates.get("mpesa_agent_number", lead.mpesa_agent_number)
+    if _find_duplicate_sales_lead(agent_number, phone, exclude_id=lead.id):
+        return _error("This agent number or phone number already belongs to another agent.", 409)
+    before = {
+        key: getattr(lead, column)
+        for key, (column, _) in field_map.items()
+        if key in payload
+    }
+    before.update({
+        key: getattr(lead, key)
+        for key in ("operational_status", "registration_status")
+        if key in payload or (key == "registration_status" and operational_status == "OUT_OF_BUSINESS")
+    })
     for column, value in updates.items():
         setattr(lead, column, value)
+    lead.operational_status = operational_status
+    lead.registration_status = registration_status
     lead.company_name = company
     lead.lead_name = director or company
     lead.updated_by_id = manager.id
     lead.updated_at = datetime.utcnow()
-    after = {key: getattr(lead, column) for key, (column, _) in field_map.items() if key in payload}
+    after = {
+        key: getattr(lead, column)
+        for key, (column, _) in field_map.items()
+        if key in payload
+    }
+    after.update({
+        key: getattr(lead, key)
+        for key in ("operational_status", "registration_status")
+        if key in payload or (key == "registration_status" and operational_status == "OUT_OF_BUSINESS")
+    })
     db.session.add(AuditLog(
         actor_id=manager.id,
         action="sales_lead_updated",
@@ -2481,6 +4732,134 @@ def archive_sales_lead(lead_id):
         "data": {"id": lead.id, "is_archived": True, "archived_at": now.isoformat()},
         "error": None,
     })
+
+
+@sales_bp.delete("/leads/<int:lead_id>/permanent")
+@jwt_required()
+def permanently_delete_sales_lead(lead_id):
+    manager = _user()
+    manager_scope = _lead_manager_scope(manager) if manager else None
+    assignment = _sales_management_assignment(manager) if manager else None
+    if not manager_scope or not assignment or assignment.organizational_role != "general_manager":
+        return _error("Only General Managers can permanently delete sales leads.", 403)
+    lead = _lead_query_for(manager, manager_scope).filter_by(
+        id=lead_id,
+        is_archived=False,
+    ).first()
+    if not lead:
+        return _error("Active lead not found in your permitted Sales scope.", 404)
+    return _permanently_delete_sales_leads(manager, [lead])
+
+
+def _permanently_delete_sales_leads(manager, leads):
+    lead_ids = [lead.id for lead in leads]
+    for lead in leads:
+        db.session.add(AuditLog(
+            actor_id=manager.id,
+            action="sales_lead_permanently_deleted",
+            entity="SalesLead",
+            entity_id=str(lead.id),
+            event_metadata={
+                "assigned_to_id": lead.assigned_to_id,
+                "call_attempts": len(lead.call_logs),
+                "interaction_history_preserved": True,
+            },
+        ))
+        db.session.delete(lead)
+    try:
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        current_app.logger.exception("Permanent sales lead deletion failed")
+        return _error("Unable to permanently delete the selected leads right now.", 500)
+    return jsonify({
+        "data": {
+            "deleted": len(lead_ids),
+            "ids": lead_ids,
+            "interaction_history_preserved": True,
+        },
+        "error": None,
+    })
+
+
+@sales_bp.post("/leads/archive/bulk")
+@jwt_required()
+def bulk_archive_sales_leads():
+    manager = _user()
+    manager_scope = _lead_manager_scope(manager) if manager else None
+    if not manager_scope:
+        return _error("Lead archiving is available to Sales & Marketing managers.", 403)
+    payload = request.get_json(silent=True)
+    lead_ids = payload.get("lead_ids") if isinstance(payload, dict) else None
+    if (
+        not isinstance(lead_ids, list)
+        or not lead_ids
+        or len(lead_ids) > 1000
+        or any(not isinstance(value, int) or isinstance(value, bool) or value < 1 for value in lead_ids)
+        or len(set(lead_ids)) != len(lead_ids)
+    ):
+        return _error("lead_ids must contain up to 1000 unique positive integers.", 422)
+    leads = _lead_query_for(manager, manager_scope).filter(
+        SalesLead.id.in_(lead_ids),
+        SalesLead.is_archived.is_(False),
+    ).all()
+    if len(leads) != len(lead_ids):
+        return _error("One or more selected leads could not be found in your permitted scope.", 404)
+    now = datetime.utcnow()
+    for lead in leads:
+        lead.is_archived = True
+        lead.archived_at = now
+        lead.updated_by_id = manager.id
+        lead.updated_at = now
+        db.session.add(AuditLog(
+            actor_id=manager.id,
+            action="sales_lead_archived",
+            entity="SalesLead",
+            entity_id=str(lead.id),
+            event_metadata={
+                "assigned_to_id": lead.assigned_to_id,
+                "bulk": True,
+                "reason": "Archived by Sales & Marketing manager",
+            },
+        ))
+    try:
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        current_app.logger.exception("Bulk sales lead archive failed")
+        return _error("Unable to archive the selected leads right now.", 500)
+    return jsonify({"data": {"archived": len(leads), "ids": lead_ids}, "error": None})
+
+
+@sales_bp.delete("/leads/permanent/bulk")
+@jwt_required()
+def permanently_delete_sales_leads_bulk():
+    manager = _user()
+    manager_scope = _lead_manager_scope(manager) if manager else None
+    assignment = _sales_management_assignment(manager) if manager else None
+    if (
+        not manager_scope
+        or not assignment
+        or assignment.organizational_role != "general_manager"
+    ):
+        return _error("Only General Managers can permanently delete sales leads.", 403)
+    payload = request.get_json(silent=True)
+    lead_ids = payload.get("lead_ids") if isinstance(payload, dict) else None
+    if (
+        not isinstance(lead_ids, list)
+        or not lead_ids
+        or len(lead_ids) > 1000
+        or any(not isinstance(value, int) or isinstance(value, bool) or value < 1 for value in lead_ids)
+        or len(set(lead_ids)) != len(lead_ids)
+    ):
+        return _error("lead_ids must contain up to 1000 unique positive integers.", 422)
+    leads = _lead_query_for(manager, manager_scope).filter(
+        SalesLead.id.in_(lead_ids),
+        SalesLead.is_archived.is_(False),
+    ).all()
+    if len(leads) != len(lead_ids):
+        return _error("One or more selected leads could not be found in your permitted scope.", 404)
+    return _permanently_delete_sales_leads(manager, leads)
 
 
 @sales_bp.get("/leads/follow-ups")
@@ -2729,6 +5108,7 @@ def _analytics_filters(reports, query_level=False):
             return _analytics_bool(normalized)
 
         referral = optional_bool("referral")
+        archived = optional_bool("archived")
         appointment_value = args.get("appointment")
         if appointment_value is None or not appointment_value.strip():
             appointment = None
@@ -2748,6 +5128,11 @@ def _analytics_filters(reports, query_level=False):
     location = (args.get("location") or "").strip().casefold()
     search = (args.get("search") or "").strip().casefold()
     client_type = (args.get("client_type") or "").strip().casefold()
+    reports = reports.filter(
+        SalesDailyReport.archived_at.is_not(None)
+        if archived
+        else SalesDailyReport.archived_at.is_(None)
+    )
     if query_level:
         if from_date:
             reports = reports.filter(SalesDailyReport.date_visited >= from_date)
@@ -2869,9 +5254,22 @@ def _analytics_authorized_viewer():
     return viewer, None
 
 
-def _registration_record(report, include_witness_details):
+def _registration_record(report, include_witness_details, include_contact_phone=False):
     data = _analytics_report_data(report)
     category = _analytics_category(report)
+
+    def saved_value(key):
+        value = getattr(report, key, None)
+        if value is not None and value != "":
+            return value
+        return data.get(key)
+
+    def saved_date(key):
+        value = _analytics_date(saved_value(key))
+        return value.isoformat() if value else None
+
+    employee = getattr(report, "employee", None)
+    contact_phone = saved_value("contact_phone")
     documents = [
         {
             "key": key,
@@ -2884,31 +5282,36 @@ def _registration_record(report, include_witness_details):
     result = {
         "id": report.id,
         "employee_id": report.employee_id,
-        "employee_name": report.employee.full_name if report.employee else None,
-        "agent_name": report.agent_name,
-        "agent_number": report.agent_number,
-        "store_number": report.store_number,
-        "business_owner_name": report.business_owner_name,
-        "business_location": report.business_location,
-        "date_visited": report.date_visited.isoformat() if report.date_visited else None,
-        "visit_date": report.date_visited.isoformat() if report.date_visited else None,
-        "registration_date": report.registration_date.isoformat() if report.registration_date else None,
-        "completion_date": report.completion_date.isoformat() if report.completion_date else None,
-        "customer_type": report.customer_type,
-        "outcome": report.outcome,
+        "employee_name": employee.full_name if employee else data.get("employee_name"),
+        "agent_name": saved_value("agent_name"),
+        "agent_number": saved_value("agent_number"),
+        "store_number": saved_value("store_number"),
+        "business_owner_name": saved_value("business_owner_name"),
+        "business_location": saved_value("business_location"),
+        "date_visited": saved_date("date_visited"),
+        "visit_date": saved_date("date_visited"),
+        "registration_date": saved_date("registration_date"),
+        "completion_date": saved_date("completion_date"),
+        "customer_type": category,
+        "outcome": saved_value("outcome"),
         "registration_status": _analytics_status(report).upper(),
+        "is_archived": report.archived_at is not None,
+        "archived_at": report.archived_at.isoformat() if report.archived_at else None,
+        "has_contact_phone": bool(contact_phone),
         "stored_registration_status": data.get("registration_status"),
         "registration_started": _analytics_started(report),
         "documents": documents,
         "missing_requirements": _analytics_missing_requirements(report),
-        "notes": report.notes,
-        "witness_name": report.witness_name,
+        "notes": saved_value("notes"),
+        "witness_name": saved_value("witness_name"),
     }
     if include_witness_details:
         result.update({
-            "witness_id_number": report.witness_id_number,
-            "witness_phone": report.witness_phone,
+            "witness_id_number": saved_value("witness_id_number"),
+            "witness_phone": saved_value("witness_phone"),
         })
+    if include_contact_phone:
+        result["contact_phone"] = contact_phone
     return result
 
 
@@ -3004,7 +5407,58 @@ def registration_analytics_records():
             page_reports.append(report)
 
     writer = can(viewer, "sales_reports.write")
-    rows = [_registration_record(report, writer) for report in page_reports]
+    include_contact_phone = (
+        writer
+        or _sales_management_assignment(viewer) is not None
+        or is_system_admin(viewer)
+    )
+    rows = [
+        _registration_record(report, writer, include_contact_phone)
+        for report in page_reports
+    ]
+    report_ids = [str(report.id) for report in page_reports]
+    reminder_events = AuditLog.query.filter(
+        AuditLog.entity == "SalesDailyReport",
+        AuditLog.action == "sales_registration_document_reminder",
+        AuditLog.entity_id.in_(report_ids),
+    ).order_by(AuditLog.timestamp.desc()).all() if report_ids else []
+    latest_reminder = {}
+    for event in reminder_events:
+        latest_reminder.setdefault(event.entity_id, event.timestamp)
+    reports_by_id = {str(report.id): report for report in page_reports}
+    for row in rows:
+        report = reports_by_id[str(row["id"])]
+        data = _analytics_report_data(report)
+        details = data.get("follow_up_details") or data.get("followup_details")
+        completed_follow_up = next(
+            (
+                follow_up.get("completed_at")
+                for follow_up in (
+                    data.get("recovery_follow_up"),
+                    data.get("referral_follow_up"),
+                )
+                if isinstance(follow_up, dict) and follow_up.get("completed_at")
+            ),
+            None,
+        )
+        follow_up_at = (
+            data.get("follow_up_at")
+            or data.get("followup_at")
+            or data.get("follow_up_date")
+            or completed_follow_up
+        )
+        reminder_at = latest_reminder.get(str(row["id"]))
+        row.update({
+            "follow_up_done": (
+                _analytics_bool(data.get("follow_up_done"))
+                or bool(follow_up_at or reminder_at)
+            ),
+            "follow_up_details": details,
+            "follow_up_at": (
+                reminder_at.isoformat() if reminder_at
+                else str(follow_up_at) if follow_up_at else None
+            ),
+        })
     filters = {key: value for key, value in request.args.items() if key not in {"page", "per_page"}}
     return jsonify({
         "data": {
@@ -3023,6 +5477,221 @@ def registration_analytics_records():
     })
 
 
+@sales_bp.route("/analytics/registration-reminder-templates", methods=["GET", "POST"])
+@jwt_required()
+def registration_reminder_templates():
+    viewer, error = _analytics_authorized_viewer()
+    if error:
+        return error
+    if not (_sales_management_assignment(viewer) or is_system_admin(viewer)):
+        return _error("Only Sales & Marketing managers can manage reminder templates.", 403)
+
+    if request.method == "GET":
+        templates = MFloatMessageTemplate.query.filter(
+            MFloatMessageTemplate.created_by_id == viewer.id,
+            MFloatMessageTemplate.body.contains("{missing_documents}"),
+        ).order_by(MFloatMessageTemplate.updated_at.desc()).all()
+        return jsonify({
+            "data": [
+                {
+                    "id": str(template.id),
+                    "name": template.name,
+                    "body": _with_registration_reminder_contact_footer(template.body),
+                    "updated_at": template.updated_at.isoformat(),
+                }
+                for template in templates
+            ],
+            "error": None,
+        })
+
+    payload = request.get_json(silent=True) or {}
+    name = payload.get("name")
+    body = payload.get("body")
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 160:
+        return _error("Template name is required and must be 160 characters or fewer.", 422)
+    if not isinstance(body, str) or not body.strip():
+        return _error("Template message is required.", 422)
+    body = body.strip()
+    if "{missing_documents}" not in body:
+        return _error("Keep {missing_documents} in the template.", 422)
+    body = _with_registration_reminder_contact_footer(body)
+    if len(body) > 500:
+        return _error("Template message including customer support details must not exceed 500 characters.", 422)
+    template = MFloatMessageTemplate(
+        name=name.strip(),
+        channel="SMS",
+        body=body,
+        created_by_id=viewer.id,
+    )
+    db.session.add(template)
+    db.session.commit()
+    return jsonify({
+        "data": {
+            "id": str(template.id),
+            "name": template.name,
+            "body": template.body,
+            "updated_at": template.updated_at.isoformat(),
+        },
+        "error": None,
+    }), 201
+
+
+@sales_bp.route(
+    "/analytics/registration-reminder-templates/<int:template_id>",
+    methods=["PATCH", "DELETE"],
+)
+@jwt_required()
+def registration_reminder_template_detail(template_id):
+    viewer, error = _analytics_authorized_viewer()
+    if error:
+        return error
+    if not (_sales_management_assignment(viewer) or is_system_admin(viewer)):
+        return _error("Only Sales & Marketing managers can manage reminder templates.", 403)
+    template = MFloatMessageTemplate.query.filter_by(
+        id=template_id,
+        created_by_id=viewer.id,
+    ).filter(MFloatMessageTemplate.body.contains("{missing_documents}")).first()
+    if not template:
+        return _error("Reminder template not found.", 404)
+
+    if request.method == "DELETE":
+        db.session.delete(template)
+        db.session.commit()
+        return jsonify({"data": {"id": str(template_id)}, "error": None})
+
+    payload = request.get_json(silent=True) or {}
+    if "name" in payload:
+        name = payload["name"]
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 160:
+            return _error("Template name is required and must be 160 characters or fewer.", 422)
+        template.name = name.strip()
+    if "body" in payload:
+        body = payload["body"]
+        if not isinstance(body, str) or not body.strip():
+            return _error("Template message is required.", 422)
+        body = body.strip()
+        if "{missing_documents}" not in body:
+            return _error("Keep {missing_documents} in the template.", 422)
+        body = _with_registration_reminder_contact_footer(body)
+        if len(body) > 500:
+            return _error("Template message including customer support details must not exceed 500 characters.", 422)
+        template.body = body
+    template.body = _with_registration_reminder_contact_footer(template.body)
+    db.session.commit()
+    return jsonify({
+        "data": {
+            "id": str(template.id),
+            "name": template.name,
+            "body": template.body,
+            "updated_at": template.updated_at.isoformat(),
+        },
+        "error": None,
+    })
+
+
+@sales_bp.post("/analytics/registration-records/<int:report_id>/reminder")
+@jwt_required()
+def send_registration_document_reminder(report_id):
+    viewer, error = _analytics_authorized_viewer()
+    if error:
+        return error
+    if not (
+        can(viewer, "sales_reports.write")
+        or _sales_management_assignment(viewer)
+        or is_system_admin(viewer)
+    ):
+        return _error("Only Sales & Marketing managers can send document reminders.", 403)
+    report = _scope_sales_reports(_sales_reports(), viewer).filter(
+        SalesDailyReport.id == report_id
+    ).first()
+    if not report:
+        return _error("Registration record not found.", 404)
+    missing = _analytics_missing_requirements(report)
+    missing_labels = [
+        REGISTRATION_DOCUMENT_LABELS.get(item, item.replace("_", " ").title())
+        for item in missing
+        if item not in WITNESS_REQUIREMENTS if item in REGISTRATION_DOCUMENT_REQUIREMENTS.get(
+            _analytics_category(report), ()
+        )
+    ]
+    if not missing_labels:
+        return _error("This registration has no outstanding documents.", 409)
+    payload = request.get_json(silent=True) or {}
+    custom_message = payload.get("message")
+    if custom_message is not None:
+        if not isinstance(custom_message, str) or len(custom_message.strip()) > 500:
+            return _error("message must be text no longer than 500 characters.", 422)
+    report_data = _analytics_report_data(report)
+    contact_phone = report.contact_phone or report_data.get("contact_phone")
+    agent_name = (
+        report.business_owner_name
+        or report.agent_name
+        or report_data.get("business_owner_name")
+        or report_data.get("agent_name")
+        or "valued customer"
+    )
+    documents_text = ", ".join(missing_labels)
+    message = (
+        custom_message.strip()
+        if isinstance(custom_message, str) and custom_message.strip()
+        else (
+            f"Hello {agent_name}, this is a reminder from Okoa Float. "
+            f"Your {_analytics_category(report).replace('_', ' ')} registration is incomplete. "
+            f"Please submit the remaining document(s): {documents_text}. "
+            "Thank you."
+        )
+    )
+    message = _with_registration_reminder_contact_footer(message)
+    if len(message) > 500:
+        return _error(
+            "The reminder message including customer support details must not exceed 500 characters.",
+            422,
+        )
+    sms_sent = False
+    sms_detail = None
+    if contact_phone:
+        try:
+            sms_sent, sms_detail = send_sms(contact_phone, message)
+        except Exception:
+            current_app.logger.exception(
+                "Unexpected error sending registration reminder for report %s", report.id
+            )
+    if report.employee_id and viewer.id != report.employee_id:
+        db.session.add(Notification(
+            user_id=report.employee_id,
+            title="Registration document reminder",
+            body=(
+                f"{agent_name} was sent a reminder for outstanding documents: "
+                f"{documents_text}. SMS delivered: {'yes' if sms_sent else 'no'}."
+            ),
+        ))
+    db.session.add(AuditLog(
+        actor_id=viewer.id,
+        action="sales_registration_document_reminder",
+        entity="SalesDailyReport",
+        entity_id=str(report.id),
+        event_metadata={
+            "agent_name": agent_name,
+            "missing_documents": missing_labels,
+            "sms_sent": sms_sent,
+            "sms_detail": sms_detail,
+        },
+    ))
+    db.session.commit()
+    return jsonify({
+        "data": {
+            "report_id": report.id,
+            "agent_name": agent_name,
+            "missing_documents": missing_labels,
+            "message": message,
+            "sms_sent": sms_sent,
+            "sms_detail": sms_detail,
+        },
+        "error": None,
+        "message": "Registration document reminder recorded.",
+    })
+
+
 @sales_bp.get("/analytics/employee-performance")
 @jwt_required()
 def employee_registration_performance():
@@ -3031,7 +5700,7 @@ def employee_registration_performance():
         return error
     assignment = _sales_management_assignment(viewer)
     admin_scope = is_system_admin(viewer) or (
-        can(viewer, "sales_reports.view") and is_hr_admin(viewer)
+        can(viewer, "sales_reports.view") and is_system_admin(viewer)
     )
     if not assignment and not admin_scope:
         return _error("Employee performance is available to Sales & Marketing managers.", 403)
@@ -3064,13 +5733,9 @@ def employee_registration_performance():
     employees = _sales_employee_query().filter(User.id.in_(employee_ids)).order_by(
         User.full_name.asc(), User.id.asc()
     ).all()
-    reports = _scope_sales_reports(_sales_reports(), viewer)
-    if from_date:
-        reports = reports.filter(SalesDailyReport.completion_date >= from_date)
-    if to_date:
-        reports = reports.filter(SalesDailyReport.completion_date <= to_date)
-    if category:
-        reports = reports.filter(func.lower(SalesDailyReport.customer_type) == category)
+    reports = _scope_sales_reports(_sales_reports(), viewer).filter(
+        SalesDailyReport.archived_at.is_(None)
+    )
     performance = calculate_employee_performance(
         employees, reports.yield_per(200), from_date, to_date, category or None
     )
@@ -3084,6 +5749,437 @@ def employee_registration_performance():
             "scope": assignment.organizational_role if assignment else "org",
         },
         "error": None,
+    })
+
+
+@sales_bp.get("/analytics/employee-performance/export.<export_format>")
+@jwt_required()
+def export_employee_registration_performance(export_format):
+    viewer, error = _analytics_authorized_viewer()
+    if error:
+        return error
+    if export_format not in {"csv", "xlsx"}:
+        return _error("Export format must be csv or xlsx.", 422)
+    include_pivot_table_value = request.args.get("include_pivot_table", "true").strip().lower()
+    if include_pivot_table_value not in {"true", "false"}:
+        return _error("include_pivot_table must be true or false.", 422)
+    include_pivot_table = include_pivot_table_value == "true"
+
+    assignment = _sales_management_assignment(viewer)
+    if not assignment and not is_system_admin(viewer):
+        return _error("Employee performance exports are available to Sales & Marketing managers.", 403)
+    try:
+        from_date = _date(request.args.get("from"))
+        to_date = _date(request.args.get("to"))
+        if request.args.get("from") and not from_date:
+            raise ValueError("'from' must be an ISO date")
+        if request.args.get("to") and not to_date:
+            raise ValueError("'to' must be an ISO date")
+        if from_date and to_date and from_date > to_date:
+            raise ValueError("'from' must not be after 'to'")
+        category = (request.args.get("category") or "").strip().lower()
+        if category and category not in CUSTOMER_TYPES:
+            raise ValueError("category must be agent or sub_agent")
+        employee_id = int(request.args["employee_id"]) if request.args.get("employee_id") else None
+        if employee_id is not None and employee_id < 1:
+            raise ValueError("employee_id must be a positive integer")
+    except (TypeError, ValueError) as error:
+        return _error(str(error), 422)
+
+    employee_ids = (
+        _sales_employee_ids_for_manager(viewer, assignment)
+        if assignment
+        else _sales_employee_query()
+        .filter(
+            User.is_active.is_(True),
+            User.is_archived.is_(False),
+            User.is_deleted.is_(False),
+        )
+        .with_entities(User.id)
+    )
+    employees = _sales_employee_query().filter(User.id.in_(employee_ids)).order_by(
+        User.full_name.asc(), User.id.asc()
+    ).all()
+    allowed_employee_ids = {employee.id for employee in employees}
+    if employee_id and employee_id not in allowed_employee_ids:
+        return _error("Employee is outside your permitted Sales scope.", 403)
+
+    reports = _scope_sales_reports(_sales_reports(), viewer).filter(
+        SalesDailyReport.archived_at.is_(None)
+    )
+
+    performance_reports = []
+    detail_rows = []
+    pivot_rows = []
+    employees_by_id = {employee.id: employee for employee in employees}
+    for report in reports.yield_per(200):
+        if not _analytics_eligible(report):
+            continue
+        report_category = _analytics_category(report)
+        if category and report_category != category:
+            continue
+        employee = employees_by_id.get(report.employee_id)
+        if employee is None:
+            continue
+        status = _analytics_status(report)
+        visit_date = _analytics_date(report.date_visited)
+        performance_date = (
+            _analytics_date(report.completion_date) or visit_date
+            if status == "complete"
+            else visit_date
+        )
+        if from_date and (not performance_date or performance_date < from_date):
+            continue
+        if to_date and (not performance_date or performance_date > to_date):
+            continue
+        performance_reports.append(report)
+        if employee_id and report.employee_id != employee_id:
+            continue
+        if status == "not_started":
+            continue
+        report_data = _analytics_report_data(report)
+        submitted_documents = [
+            REGISTRATION_DOCUMENT_LABELS.get(key, key.replace("_", " ").title())
+            for key in REGISTRATION_DOCUMENT_REQUIREMENTS.get(report_category, ())
+            if _analytics_document_submitted(report, key)
+        ]
+        missing_documents = [
+            REGISTRATION_DOCUMENT_LABELS.get(key, key.replace("_", " ").title())
+            for key in _analytics_missing_requirements(report)
+        ]
+        employee_name = employee.full_name or "Unnamed employee"
+        detail_rows.append({
+            "Representative": employee_name,
+            "Agent category": (
+                "Agent / Dealer" if report_category == "agent"
+                else "Sub-Agent" if report_category == "sub_agent"
+                else report_category.title()
+            ),
+            "Registration status": status.title(),
+            "Registration ID": report.id,
+            "Performance date": performance_date,
+            "Client": report.business_owner_name or report.agent_name or "",
+            "Agent number": report.agent_number or "",
+            "Store number": report.store_number or "",
+            "Location": report.business_location or "",
+            "Visit date": visit_date,
+            "Registration date": _analytics_date(report.registration_date),
+            "Completion date": _analytics_date(report.completion_date),
+            "Documents submitted": ", ".join(submitted_documents),
+            "Documents missing": ", ".join(missing_documents),
+            "Follow-up done": "No",
+            "Follow-up date": "",
+            "Follow-up details": report_data.get("follow_up_details") or report_data.get("followup_details") or "",
+            "Notes": report.notes or "",
+            "_report_id": report.id,
+            "_report_data": report_data,
+        })
+        if include_pivot_table and status in {"complete", "incomplete"}:
+            pivot_rows.append({
+                "Representative": employee_name,
+                "Agent category": (
+                    "Agent / Dealer" if report_category == "agent"
+                    else "Sub-Agent" if report_category == "sub_agent"
+                    else report_category.title()
+                ),
+                "Registration status": status.title(),
+                "Registration ID": report.id,
+                "Performance date": performance_date,
+            })
+
+    report_ids = [str(row["_report_id"]) for row in detail_rows]
+    reminder_events = AuditLog.query.filter(
+        AuditLog.entity == "SalesDailyReport",
+        AuditLog.action == "sales_registration_document_reminder",
+        AuditLog.entity_id.in_(report_ids),
+    ).order_by(AuditLog.timestamp.desc()).all() if report_ids else []
+    latest_reminder = {}
+    for event in reminder_events:
+        latest_reminder.setdefault(event.entity_id, event.timestamp)
+    for row in detail_rows:
+        report_data = row.pop("_report_data")
+        report_id = str(row.pop("_report_id"))
+        completed_follow_up = next(
+            (
+                follow_up.get("completed_at")
+                for follow_up in (
+                    report_data.get("recovery_follow_up"),
+                    report_data.get("referral_follow_up"),
+                )
+                if isinstance(follow_up, dict) and follow_up.get("completed_at")
+            ),
+            None,
+        )
+        follow_up_at = (
+            report_data.get("follow_up_at")
+            or report_data.get("followup_at")
+            or report_data.get("follow_up_date")
+            or completed_follow_up
+        )
+        reminder_at = latest_reminder.get(report_id)
+        row["Follow-up done"] = (
+            "Yes" if _analytics_bool(report_data.get("follow_up_done"))
+            or bool(follow_up_at or reminder_at)
+            else "No"
+        )
+        row["Follow-up date"] = (
+            reminder_at.isoformat() if reminder_at
+            else str(follow_up_at) if follow_up_at else ""
+        )
+
+    performance = calculate_employee_performance(
+        employees, performance_reports, from_date, to_date, category or None
+    )
+    performance_rows = [
+        row for row in performance["rows"]
+        if not employee_id or row["employee_id"] == employee_id
+    ]
+    exported_total_complete = sum(row["complete"] for row in performance_rows)
+    exported_total_incomplete = sum(row["incomplete"] for row in performance_rows)
+    def safe_spreadsheet_value(value):
+        if isinstance(value, str) and value.lstrip(" \t\r\n")[:1] in {"=", "+", "-", "@"}:
+            return f"'{value}"
+        return value
+
+    if export_format == "csv":
+        headers = (
+            "employee_id", "employee_name", "agent_complete", "agent_incomplete",
+            "sub_agent_complete", "sub_agent_incomplete", "complete", "incomplete",
+            "visited", "started",
+        )
+        output = io.StringIO()
+        writer = csv.DictWriter(output, fieldnames=headers)
+        writer.writeheader()
+        writer.writerows({
+            key: safe_spreadsheet_value(row.get(key, 0))
+            for key in headers
+        } for row in performance_rows)
+        return Response(
+            output.getvalue(),
+            mimetype="text/csv",
+            headers={"Content-Disposition": "attachment; filename=sales-registration-performance.csv"},
+        )
+
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Font, PatternFill
+
+        def append_excel_row(sheet, values):
+            row_index = sheet.max_row + 1
+            for column_index, value in enumerate(values, start=1):
+                sheet.cell(
+                    row=row_index,
+                    column=column_index,
+                    value=safe_spreadsheet_value(value),
+                )
+
+        workbook = Workbook()
+        analysis_sheet = workbook.active
+        analysis_sheet.title = "Analysis & Performance"
+        append_excel_row(analysis_sheet, ["Sales registration analysis & performance"])
+        append_excel_row(analysis_sheet, [
+            "Date range",
+            f"{from_date.isoformat() if from_date else 'All dates'} to {to_date.isoformat() if to_date else 'Present'}",
+        ])
+        append_excel_row(analysis_sheet, ["Category", category.replace("_", " ").title() if category else "All categories"])
+        append_excel_row(analysis_sheet, [
+            "Representative",
+            employees_by_id[employee_id].full_name if employee_id else "All representatives",
+        ])
+        append_excel_row(analysis_sheet, [""])
+        append_excel_row(analysis_sheet, ["Team / representative summary"])
+        append_excel_row(analysis_sheet, [
+            "Representative", "Agent / Dealer complete", "Agent / Dealer incomplete",
+            "Sub-Agent complete", "Sub-Agent incomplete", "Total complete",
+            "Total incomplete", "Visited", "Started", "Completion rate",
+        ])
+        for row in performance_rows:
+            registrations = row["complete"] + row["incomplete"]
+            append_excel_row(analysis_sheet, [
+                row["employee_name"], row["agent_complete"], row["agent_incomplete"],
+                row["sub_agent_complete"], row["sub_agent_incomplete"],
+                row["complete"], row["incomplete"], row["visited"], row["started"],
+                row["complete"] / registrations if registrations else 0,
+            ])
+        append_excel_row(analysis_sheet, [""])
+        append_excel_row(analysis_sheet, ["Totals"])
+        append_excel_row(analysis_sheet, [
+            "Completed registrations", exported_total_complete,
+            "Incomplete registrations", exported_total_incomplete,
+            "Team average complete registrations", performance["team_average"],
+        ])
+        analysis_sheet.freeze_panes = "A8"
+        analysis_sheet.auto_filter.ref = f"A7:J{7 + len(performance_rows)}"
+        analysis_sheet.column_dimensions["A"].width = 38
+        for column_letter in "BCDEFGHI":
+            analysis_sheet.column_dimensions[column_letter].width = 21
+        analysis_sheet.column_dimensions["J"].width = 18
+        for cell in analysis_sheet[7]:
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = PatternFill("solid", fgColor="9A430C")
+        for cell in analysis_sheet[1]:
+            cell.font = Font(bold=True, size=16, color="783A12")
+        for row in range(8, 8 + len(performance_rows)):
+            analysis_sheet.cell(row, 10).number_format = "0.0%"
+
+        detail_headers = [
+            "Representative", "Agent category", "Registration status", "Registration ID",
+            "Performance date", "Client", "Agent number", "Store number", "Location",
+            "Visit date", "Registration date", "Completion date", "Documents submitted",
+            "Documents missing", "Follow-up done", "Follow-up date", "Follow-up details", "Notes",
+        ]
+        details_sheet = workbook.create_sheet("Registrations")
+        details_sheet.append(detail_headers)
+        for row in detail_rows:
+            append_excel_row(details_sheet, [row[header] for header in detail_headers])
+        details_sheet.freeze_panes = "A2"
+        details_sheet.auto_filter.ref = details_sheet.dimensions
+
+        if include_pivot_table:
+            pivot_headers = [
+                "Representative", "Agent category", "Registration status",
+                "Registration ID", "Performance date",
+            ]
+            pivot_data_sheet = workbook.create_sheet("Pivot Data")
+            pivot_data_sheet.append(pivot_headers)
+            for row in pivot_rows:
+                append_excel_row(pivot_data_sheet, [row[header] for header in pivot_headers])
+            pivot_data_sheet.sheet_state = "hidden"
+            pivot_analysis_sheet = workbook.create_sheet("Pivot Analysis")
+            workbook.move_sheet(details_sheet, offset=-1)
+            workbook.move_sheet(pivot_analysis_sheet, offset=-2)
+        else:
+            workbook.move_sheet(details_sheet, offset=-1)
+        workbook.active = 0
+
+        with tempfile.TemporaryDirectory(prefix="okoa-sales-performance-") as directory:
+            workbook_path = Path(directory) / "sales-registration-performance.xlsx"
+            workbook.save(workbook_path)
+            if include_pivot_table:
+                add_native_registration_pivot(str(workbook_path))
+            return Response(
+                workbook_path.read_bytes(),
+                mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                headers={"Content-Disposition": "attachment; filename=sales-registration-performance.xlsx"},
+            )
+    except (OSError, RuntimeError, ValueError):
+        current_app.logger.exception("Unable to export Sales registration performance workbook")
+        message = (
+            "Unable to generate the Excel PivotTable report. Please retry or export CSV."
+            if include_pivot_table
+            else "Unable to generate the Excel report. Please retry or export CSV."
+        )
+        return _error(message, 503)
+
+
+@sales_bp.post("/analytics/employee-performance/<int:employee_id>/archive")
+@jwt_required()
+def archive_employee_registration_reports(employee_id):
+    viewer, error = _analytics_authorized_viewer()
+    if error:
+        return error
+    assignment = _sales_management_assignment(viewer)
+    if not assignment and not is_system_admin(viewer):
+        return _error("Only Sales & Marketing managers can archive registration reports.", 403)
+
+    try:
+        from_date = _date(request.args.get("from"))
+        to_date = _date(request.args.get("to"))
+        if request.args.get("from") and not from_date:
+            raise ValueError("'from' must be an ISO date")
+        if request.args.get("to") and not to_date:
+            raise ValueError("'to' must be an ISO date")
+        if from_date and to_date and from_date > to_date:
+            raise ValueError("'from' must not be after 'to'")
+        category = (request.args.get("category") or "").strip().lower()
+        if category and category not in CUSTOMER_TYPES:
+            raise ValueError("category must be agent or sub_agent")
+    except (TypeError, ValueError) as error:
+        return _error(str(error), 422)
+
+    allowed_employee_ids = (
+        _sales_employee_ids_for_manager(viewer, assignment)
+        if assignment
+        else _sales_employee_query().with_entities(User.id)
+    )
+    if not db.session.query(allowed_employee_ids.filter(User.id == employee_id).exists()).scalar():
+        return _error("Sales representative not found in your reporting scope.", 404)
+
+    reports = _scope_sales_reports(_sales_reports(), viewer).filter(
+        SalesDailyReport.employee_id == employee_id,
+        SalesDailyReport.archived_at.is_(None),
+    )
+    if category:
+        reports = reports.filter(func.lower(SalesDailyReport.customer_type) == category)
+
+    now = datetime.utcnow()
+    archived_count = 0
+    for report in reports.yield_per(200):
+        status = _analytics_status(report)
+        if not _analytics_eligible(report) or status not in {"complete", "incomplete"}:
+            continue
+        report_date = (
+            _analytics_date(report.completion_date) or _analytics_date(report.date_visited)
+            if status == "complete"
+            else _analytics_date(report.date_visited)
+        )
+        if from_date and (not report_date or report_date < from_date):
+            continue
+        if to_date and (not report_date or report_date > to_date):
+            continue
+        report.archived_at = now
+        report.archived_by_id = viewer.id
+        archived_count += 1
+    db.session.add(AuditLog(
+        actor_id=viewer.id,
+        action="sales_registration_reports_archived",
+        entity="SalesDailyReport",
+        entity_id=str(employee_id),
+        event_metadata={
+            "employee_id": employee_id,
+            "archived_count": archived_count,
+            "from": from_date.isoformat() if from_date else None,
+            "to": to_date.isoformat() if to_date else None,
+            "category": category or "all",
+        },
+    ))
+    db.session.commit()
+    return jsonify({
+        "data": {"employee_id": employee_id, "archived_count": archived_count},
+        "error": None,
+        "message": "Registration reports archived.",
+    })
+
+
+@sales_bp.post("/analytics/registration-records/<int:report_id>/restore")
+@jwt_required()
+def restore_registration_record(report_id):
+    viewer, error = _analytics_authorized_viewer()
+    if error:
+        return error
+    assignment = _sales_management_assignment(viewer)
+    if not assignment and not is_system_admin(viewer):
+        return _error("Only Sales & Marketing managers can restore registration reports.", 403)
+    report = _scope_sales_reports(_sales_reports(), viewer).filter(
+        SalesDailyReport.id == report_id,
+        SalesDailyReport.archived_at.is_not(None),
+    ).first()
+    if not report:
+        return _error("Archived registration report not found.", 404)
+    report.archived_at = None
+    report.archived_by_id = None
+    db.session.add(AuditLog(
+        actor_id=viewer.id,
+        action="sales_registration_report_restored",
+        entity="SalesDailyReport",
+        entity_id=str(report.id),
+        event_metadata={"report_id": report.id, "employee_id": report.employee_id},
+    ))
+    db.session.commit()
+    return jsonify({
+        "data": {"id": report.id, "is_archived": False},
+        "error": None,
+        "message": "Registration report restored.",
     })
 
 
@@ -3226,7 +6322,7 @@ def field_agent_analytics():
         return _error("Team field-agent analytics are available to Sales & Marketing managers.", 403)
     if request.path.endswith("/org") and not (
         is_system_admin(viewer)
-        or (is_hr_admin(viewer) and can(viewer, "sales_reports.view"))
+        or (is_system_admin(viewer) and can(viewer, "sales_reports.view"))
         or (assignment and assignment.organizational_role == "general_manager")
     ):
         return _error("Organization field-agent analytics require organization-level access.", 403)
@@ -3238,7 +6334,7 @@ def field_agent_analytics():
         scope = (
             "org" if assignment.organizational_role == "general_manager" else "team"
         )
-    elif is_system_admin(viewer) or (is_hr_admin(viewer) and can(viewer, "sales_reports.view")):
+    elif is_system_admin(viewer) or (is_system_admin(viewer) and can(viewer, "sales_reports.view")):
         employees = _sales_employee_query().filter(
             User.is_active.is_(True),
             User.is_archived.is_(False),
@@ -3267,6 +6363,135 @@ def field_agent_analytics():
     data = _field_agent_analytics(reports, employees, from_date, to_date)
     data["scope"] = scope
     return jsonify({"data": data, "error": None})
+
+
+@sales_bp.get("/analytics/field-agents/calendar")
+@jwt_required()
+def field_agent_calendar():
+    viewer, error = _analytics_authorized_viewer()
+    if error:
+        return error
+    try:
+        year = int(request.args.get("year", date.today().year))
+        employee_id = int(request.args["employee_id"]) if request.args.get("employee_id") else None
+        if not 1 <= year <= 9998:
+            raise ValueError("year must be between 1 and 9998")
+        if employee_id is not None and employee_id < 1:
+            raise ValueError("employee_id must be a positive integer")
+    except (TypeError, ValueError) as error:
+        return _error(str(error), 422)
+
+    assignment = _sales_management_assignment(viewer)
+    if assignment:
+        employee_ids = _sales_employee_ids_for_manager(viewer, assignment)
+        employees = _sales_employee_query().filter(User.id.in_(employee_ids)).order_by(
+            User.full_name.asc(), User.id.asc()
+        ).all()
+        scope = "org" if assignment.organizational_role == "general_manager" else "team"
+    elif is_system_admin(viewer):
+        employees = _sales_employee_query().filter(
+            User.is_active.is_(True),
+            User.is_archived.is_(False),
+            User.is_deleted.is_(False),
+        ).order_by(User.full_name.asc(), User.id.asc()).all()
+        scope = "org"
+    else:
+        employees = [viewer]
+        scope = "mine"
+
+    employees_by_id = {employee.id: employee for employee in employees}
+    if employee_id is not None and employee_id not in employees_by_id:
+        return _error("Employee is outside your permitted Sales scope.", 403)
+
+    visits = []
+    appointments = []
+    if employee_id is not None:
+        year_start = date(year, 1, 1)
+        year_end = date(year + 1, 1, 1)
+        report_query = _scope_sales_reports(_sales_reports(), viewer).filter(
+            SalesDailyReport.employee_id == employee_id,
+            SalesDailyReport.archived_at.is_(None),
+            SalesDailyReport.date_visited >= year_start,
+            SalesDailyReport.date_visited < year_end,
+        ).options(
+            joinedload(SalesDailyReport.employee),
+            joinedload(SalesDailyReport.appointment),
+        ).order_by(SalesDailyReport.date_visited.asc(), SalesDailyReport.id.asc())
+
+        for report in report_query:
+            category = _analytics_category(report)
+            data = _analytics_report_data(report)
+            submitted_documents = [
+                REGISTRATION_DOCUMENT_LABELS.get(key, key.replace("_", " ").title())
+                for key in REGISTRATION_DOCUMENT_REQUIREMENTS.get(category, ())
+                if _analytics_document_submitted(report, key)
+            ]
+            missing_documents = [
+                REGISTRATION_DOCUMENT_LABELS.get(key, key.replace("_", " ").title())
+                for key in _analytics_missing_requirements(report)
+            ]
+            visits.append({
+                "id": report.id,
+                "date": report.date_visited.isoformat(),
+                "client_name": report.business_owner_name or report.agent_name,
+                "business_name": report.agent_name,
+                "category": category,
+                "status": _analytics_status(report),
+                "outcome": report.outcome,
+                "location": report.business_location or "",
+                "submitted_documents": submitted_documents,
+                "missing_documents": missing_documents,
+                "notes": report.notes or "",
+            })
+
+        local_timezone = ZoneInfo("Africa/Nairobi")
+        year_start_utc = datetime(year, 1, 1, tzinfo=local_timezone).astimezone(
+            timezone.utc
+        ).replace(tzinfo=None)
+        year_end_utc = datetime(year + 1, 1, 1, tzinfo=local_timezone).astimezone(
+            timezone.utc
+        ).replace(tzinfo=None)
+        appointment_rows = SalesAppointment.query.join(
+            SalesDailyReport, SalesDailyReport.id == SalesAppointment.report_id
+        ).filter(
+            SalesAppointment.employee_id == employee_id,
+            SalesAppointment.status.in_({"scheduled", "rescheduled", "completed"}),
+            SalesAppointment.archived_at.is_(None),
+            SalesDailyReport.archived_at.is_(None),
+            SalesAppointment.start_at_utc >= year_start_utc,
+            SalesAppointment.start_at_utc < year_end_utc,
+        ).options(
+            joinedload(SalesAppointment.report),
+        ).order_by(SalesAppointment.start_at_utc.asc(), SalesAppointment.id.asc()).all()
+        for appointment in appointment_rows:
+            item = appointment.to_dict()
+            local_start = item["local_start"]
+            appointments.append({
+                "id": appointment.id,
+                "report_id": appointment.report_id,
+                "date": local_start.split("T", 1)[0],
+                "time": local_start.split("T", 1)[1][:5],
+                "client_name": appointment.client_name,
+                "business_name": appointment.business_name,
+                "status": appointment.status,
+                "channel": appointment.channel,
+                "location": appointment.location or "",
+                "meeting_link": appointment.meeting_link,
+            })
+
+    return jsonify({
+        "data": {
+            "year": year,
+            "scope": scope,
+            "employees": [
+                {"id": employee.id, "name": employee.full_name}
+                for employee in employees
+            ],
+            "visits": visits,
+            "appointments": appointments,
+        },
+        "error": None,
+    })
 
 
 @sales_bp.get("/analytics/field-agents/export.csv")
@@ -3771,7 +6996,7 @@ def _v2_action(action):
         return None, _error("Reports outside your active department are read-only", 403)
     comment = str(payload.get("reason") or payload.get("comment") or "").strip()
     title = {"chase": "Sales report follow-up", "flag": "Sales report flagged", "verify": "Sales report verified"}[action]
-    message = comment or {"chase": "Your manager requested a follow-up on this sales report.", "flag": "HR flagged this sales report for review.", "verify": "HR verified this sales report."}[action]
+    message = comment or {"chase": "Your manager requested a follow-up on this sales report.", "flag": "Administration flagged this sales report for review.", "verify": "Administration verified this sales report."}[action]
     db.session.add(Notification(user_id=report.employee_id, title=title, body=message))
     db.session.add(AuditLog(actor_id=actor.id, action=f"sales_{action}", entity="SalesDailyReport", entity_id=str(report.id), event_metadata={"reason": comment, "report_id": report.id}))
     db.session.commit()

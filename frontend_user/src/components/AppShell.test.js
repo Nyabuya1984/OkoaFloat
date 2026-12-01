@@ -84,7 +84,7 @@ test('super admin can select an active approved user account', async () => {
     onStartUserAccess,
   });
 
-  expect(container.querySelector('[aria-label="Super-admin account access"]')?.parentElement.className)
+  expect(container.querySelector('[aria-label="System Administrator account access"]')?.parentElement.className)
     .toContain('app-shell-content');
   await act(async () => Promise.resolve());
   const selector = container.querySelector('[aria-label="Access a user account"]');
@@ -113,7 +113,7 @@ test('an accessed account shows a return-to-admin action', async () => {
   });
 
   const button = Array.from(container.querySelectorAll('button'))
-    .find((item) => item.textContent === 'Return to super admin');
+    .find((item) => item.textContent === 'Return to System Administrator');
   expect(button).toBeTruthy();
   await act(async () => {
     Simulate.click(button);

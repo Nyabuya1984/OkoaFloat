@@ -5,8 +5,6 @@ const ACCEPTED_TYPES = [
   'application/pdf',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
 ];
-const MAX_SIZE = 10 * 1024 * 1024;
-
 export default function HandoverAttachment({ requestId, attachments = [], readOnly = false, onChange, onBeforeUpload }) {
   const inputRef = useRef(null);
   const [message, setMessage] = useState('');
@@ -21,11 +19,6 @@ export default function HandoverAttachment({ requestId, attachments = [], readOn
       setMessage('Only PDF and DOCX files are allowed.');
       return;
     }
-    if (file.size > MAX_SIZE) {
-      setMessage('The attachment must be 10 MB or smaller.');
-      return;
-    }
-
     setBusy(true);
     setMessage('');
     const formData = new FormData();

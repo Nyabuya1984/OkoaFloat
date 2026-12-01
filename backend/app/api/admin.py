@@ -31,11 +31,15 @@ from app.utils.department_pages import default_department_pages as _default_depa
 admin_bp = Blueprint("admin", __name__, url_prefix="/api/admin")
 
 VALID_STATUSES = {"active", "deactivated", "archived", "deleted", "all"}
-FEATURE_ROLES = {"EMPLOYEE", "MANAGER", "HR_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}
+FEATURE_ROLES = {"EMPLOYEE", "MANAGER", "SYSTEM_ADMIN"}
 FEATURE_NAMES = {"sales_reports", "debt_collection", "customer_care"}
 DEPARTMENT_PAGE_LABELS = {
+    "mfloat": "M-Float CRM",
+    "client-registration": "Add Client",
     "sales-reports": "Sales reports",
+    "telesales": "Telesales",
     "organization-live": "Live field locations",
+    "sales-live-tracking": "Sales live tracking",
     "debt-collection": "Debt Collection",
     "customer-care-logs": "Call Logs",
     "customer-care-new": "Log Phone Call",
@@ -51,8 +55,6 @@ DEPARTMENT_PAGE_LABELS = {
     "okia-agent-shift-matrix": "Agent shift matrix",
     "okia-concern-report": "Concern report",
     "okia-escalation-report": "Escalation report",
-    "hr-module": "HR module",
-    "hr-verification": "HR verification",
 }
 
 
@@ -74,7 +76,7 @@ def _visible_query(actor):
     actor_role = normalize_role(getattr(actor, "role", None))
     if actor_role == "MANAGER":
         query = query.filter(or_(User.id == actor.id, User.manager_id == actor.id))
-    elif actor_role not in {"SYSTEM_ADMIN", "HR_ADMIN", "SUPER_ADMIN"}:
+    elif actor_role not in {"SYSTEM_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}:
         query = query.filter(User.id == actor.id)
     return query
 
@@ -283,7 +285,7 @@ def assign_department_role(user_id):
 def list_user_duties():
     actor = _actor()
     if actor is None or not actor.is_currently_active() or not is_super_admin(actor):
-        return _error("Only a super administrator can view employee duties", "FORBIDDEN", 403)
+        return _error("Only a System Administrator can view employee duties", "FORBIDDEN", 403)
     assignments = DebtCollectionDutyAssignment.query.order_by(
         DebtCollectionDutyAssignment.user_id,
         DebtCollectionDutyAssignment.duty,
@@ -301,7 +303,7 @@ def update_user_duties(user_id):
 
     actor = _actor()
     if actor is None or not actor.is_currently_active() or not is_super_admin(actor):
-        return _error("Only a super administrator can assign employee duties", "FORBIDDEN", 403)
+        return _error("Only a System Administrator can assign employee duties", "FORBIDDEN", 403)
     target = db.session.get(User, user_id)
     if not target or not target.is_currently_active():
         return _error("Active employee not found", "NOT_FOUND", 404)
@@ -373,7 +375,7 @@ def get_department_pages():
         or actor.account_status != "approved"
         or not is_super_admin(actor)
     ):
-        return _error("Only an active super administrator can manage department pages", "FORBIDDEN", 403)
+        return _error("Only an active System Administrator can manage department pages", "FORBIDDEN", 403)
 
     configurations = {
         configuration.department_id: configuration.pages
@@ -404,7 +406,7 @@ def update_department_pages(department_id):
         or actor.account_status != "approved"
         or not is_super_admin(actor)
     ):
-        return _error("Only an active super administrator can configure department pages", "FORBIDDEN", 403)
+        return _error("Only an active System Administrator can configure department pages", "FORBIDDEN", 403)
 
     department = db.session.get(Department, department_id)
     if department is None:
@@ -503,7 +505,7 @@ def list_admin_users():
     role = request.args.get("role")
     if role:
         normalized = normalize_role(role)
-        if normalized not in {"EMPLOYEE", "MANAGER", "HR_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}:
+        if normalized not in {"EMPLOYEE", "MANAGER", "SYSTEM_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}:
             return _error("role is invalid", "VALIDATION_ERROR", 422)
         query = query.filter(User.role == normalized)
     department_id = request.args.get("department_id")

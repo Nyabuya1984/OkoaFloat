@@ -353,14 +353,15 @@ def test_debt_collection_role_can_access_assigned_loans_and_record_payment(
     portfolio = client.get("/api/collector/my-portfolio", headers=employee_headers)
     history_call = portfolio.get_json()["data"][0]["interactions"][0]
     portfolio_loan = portfolio.get_json()["data"][0]
-    assert history_call["debtor_name"] == "Brian"
+    assert history_call["debtor_name"] == "Brian Otieno"
     assert history_call["collector_name"] == "Debt Collector"
     assert history_call["promised_amount"] == "500.00"
     assert history_call["contact_date"] == date.today().isoformat()
     assert portfolio.get_json()["data"][0]["next_payment_date"] == "2026-10-07"
     assert portfolio_loan["first_name"] == "Brian"
     assert portfolio_loan["other_names"] == "Otieno"
-    assert portfolio_loan["agent_number"] == "254720000001"
+    assert portfolio_loan["agent_number"] == "AG-ASSIGNED-1"
+    assert portfolio_loan["primary_phone"] == "254720000001"
     assert portfolio_loan["owner_msisdn"] == "254720000002"
     assert portfolio_loan["operator_msisdn"] == "254720000003"
     assert portfolio_loan["agent_no"] == "AG-ASSIGNED-1"
@@ -467,7 +468,7 @@ def test_departmental_manager_reviews_full_portfolio_filters_and_reassigns(
             agent_msisdn="254720000102",
             agent_no="AG-MANAGED-2",
             store_number="STORE-B",
-            business_name="Unassigned Shop",
+            business_name="Available Shop",
             location="Mombasa",
         ),
     ]
@@ -503,7 +504,7 @@ def test_departmental_manager_reviews_full_portfolio_filters_and_reassigns(
     assigned_loan_id, unassigned_loan_id = (loan.id for loan in loans)
 
     manager_token = login_with_otp(manager.phone_number, "Manager@2026!")
-    manager_headers = {"Authorization": f"******"}
+    manager_headers = {"Authorization": f"Bearer {manager_token}"}
     manager_update = client.patch(
         f"/api/debt-collection/loans/{unassigned_loan_id}",
         headers=manager_headers,
@@ -526,7 +527,7 @@ def test_departmental_manager_reviews_full_portfolio_filters_and_reassigns(
     by_store = client.get("/api/debt-collection/loans?store_number=STORE-B", headers=manager_headers)
     assert [row["id"] for row in by_store.get_json()["data"]] == [unassigned_loan_id]
     by_agent = client.get(
-        "/api/debt-collection/loans?agent_name=Assigned&agent_number=254720000101",
+        "/api/debt-collection/loans?agent_name=Assigned&primary_phone=254720000101",
         headers=manager_headers,
     )
     assert [row["id"] for row in by_agent.get_json()["data"]] == [assigned_loan_id]
@@ -544,12 +545,16 @@ def test_departmental_manager_reviews_full_portfolio_filters_and_reassigns(
         "/api/debt-collection/export.csv", headers=manager_headers
     )
     assert csv_export.status_code == 200
-    assert csv_export.get_data(as_text=True).splitlines()[0].lstrip("\ufeff") == (
-        "first_name,other_names,agent_msisdn,owner_msisdn,operator_msisdn,"
-        "agent_no,store_number,business_name,location,loan_amount,amount_paid,"
-        "loan_balance,loan_date,last_interest_calc_date,no_of_days,"
-        "days_outstanding,status,collector_name,created_at,record_created_at"
-    )
+    export_headers = next(csv.reader(io.StringIO(csv_export.get_data(as_text=True).lstrip("\ufeff"))))
+    assert {
+        "loan_id",
+        "primary_phone",
+        "agent_number",
+        "principal_amount",
+        "outstanding_amount",
+        "portfolio_status",
+        "collection_stage",
+    }.issubset(export_headers)
     excel_export = client.get(
         "/api/debt-collection/export.xlsx", headers=manager_headers
     )
@@ -567,7 +572,7 @@ def test_departmental_manager_reviews_full_portfolio_filters_and_reassigns(
     assert [row["id"] for row in by_capacity.get_json()["data"]] == [unassigned_loan_id]
 
     collector_token = login_with_otp(first_collector.phone_number, "Collector@2026!")
-    collector_headers = {"Authorization": f"******"}
+    collector_headers = {"Authorization": f"Bearer {collector_token}"}
     collector_loans = client.get("/api/debt-collection/loans", headers=collector_headers)
     assert {row["id"] for row in collector_loans.get_json()["data"]} == {assigned_loan_id}
     collector_debtors = client.get(
@@ -631,7 +636,7 @@ def test_departmental_manager_reviews_full_portfolio_filters_and_reassigns(
     assert first_progress["pending_accounts"] == 2
 
 
-def test_team_leader_can_allocate_only_to_direct_reports(
+def test_team_leader_can_manage_team_accounts_and_allocate_to_direct_reports(
     client, session, login_with_otp
 ):
     admin = User.query.filter_by(phone_number="+254721143189").one()
@@ -736,19 +741,28 @@ def test_team_leader_can_allocate_only_to_direct_reports(
     assert summary.status_code == 200
     assert summary.get_json()["data"]["permissions"]["can_view_team"] is True
     assert summary.get_json()["data"]["permissions"]["can_manage"] is False
+    assert summary.get_json()["data"]["permissions"]["can_manage_portfolio"] is True
     visible = client.get("/api/debt-collection/loans", headers=headers)
-    assert [row["id"] for row in visible.get_json()["data"]] == [loan_rows[0].id]
+    assert {row["id"] for row in visible.get_json()["data"]} == {
+        loan_rows[0].id,
+        loan_rows[2].id,
+    }
     allocation_list = client.get(
         "/api/debt-collection/loans?include_unassigned=true", headers=headers
     )
-    assert allocation_list.status_code == 403
+    assert allocation_list.status_code == 200
+    assert {row["id"] for row in allocation_list.get_json()["data"]} == {
+        loan_rows[0].id,
+        loan_rows[2].id,
+    }
     team_collectors = client.get("/api/debt-collection/collectors", headers=headers)
     assert [row["id"] for row in team_collectors.get_json()["data"]] == [agent.id]
-    assert client.post(
+    assigned_to_team = client.post(
         f"/api/debt-collection/loans/{loan_rows[2].id}/assignments",
         headers=headers,
         json={"collector_id": agent.id},
-    ).status_code == 403
+    )
+    assert assigned_to_team.status_code == 201, assigned_to_team.get_json()
     assert client.post(
         f"/api/debt-collection/loans/{loan_rows[2].id}/assignments",
         headers=headers,
@@ -766,26 +780,33 @@ def test_team_leader_can_allocate_only_to_direct_reports(
     exported = client.get("/api/debt-collection/export.csv", headers=headers)
     assert exported.status_code == 200
     exported_lines = exported.get_data(as_text=True).splitlines()
-    assert exported_lines[0].lstrip("\ufeff") == (
-        "first_name,other_names,agent_msisdn,owner_msisdn,operator_msisdn,"
-        "agent_no,store_number,business_name,location,loan_amount,amount_paid,"
-        "loan_balance,loan_date,last_interest_calc_date,no_of_days,"
-        "days_outstanding,status,collector_name,created_at,record_created_at"
+    export_headers = next(csv.reader(io.StringIO("\n".join(exported_lines).lstrip("\ufeff"))))
+    assert {"loan_id", "primary_phone", "agent_number", "outstanding_amount"}.issubset(
+        export_headers
     )
-    assert len(exported_lines) == 2
+    assert len(exported_lines) == 3
     imported = client.post(
         "/api/debt-collection/import",
         headers=headers,
-        data={"file": (io.BytesIO(b""), "team-list.csv")},
+        data={
+            "file": (
+                io.BytesIO(
+                    b"first_name,agent_msisdn,agent_no,business_name,loan_amount\n"
+                    b"Team Import,254700000111,AG-TEAM-IMPORT,Team Import Shop,100\n"
+                ),
+                "team-list.csv",
+            )
+        },
         content_type="multipart/form-data",
     )
-    assert imported.status_code == 403
+    assert imported.status_code == 201, imported.get_json()
+    assert imported.get_json()["data"]["accepted_rows"] == 1
     updated = client.patch(
         f"/api/debt-collection/loans/{loan_rows[0].id}",
         headers=headers,
         json={"loan_amount": "120"},
     )
-    assert updated.status_code == 403
+    assert updated.status_code == 200, updated.get_json()
     outside_team_edit = client.patch(
         f"/api/debt-collection/loans/{loan_rows[1].id}",
         headers=headers,
@@ -796,20 +817,17 @@ def test_team_leader_can_allocate_only_to_direct_reports(
         f"/api/debt-collection/loans/{loan_rows[0].id}",
         headers=headers,
     )
-    assert deleted.status_code == 403
+    assert deleted.status_code == 200, deleted.get_json()
+    assert deleted.get_json()["data"]["is_archived"] is True
     debtor_update = client.patch(
         f"/api/debt-collection/debtors/{debtor_rows[0].id}",
         headers=headers,
         json={"location": "Updated by group leader"},
     )
-    assert debtor_update.status_code == 403
-    assert deleted.get_json()["data"]["deleted"] is True
+    assert debtor_update.status_code == 200, debtor_update.get_json()
     portfolio = client.get("/api/collector/my-portfolio", headers=headers)
     portfolio_rows = portfolio.get_json()["data"]
-    assert {row["id"] for row in portfolio_rows} == {
-        loan_rows[0].id,
-        loan_rows[2].id,
-    }
+    assert {row["id"] for row in portfolio_rows} == {loan_rows[2].id}
     assert all(row["is_assigned_to_me"] is False for row in portfolio_rows)
 
 
@@ -880,8 +898,8 @@ def test_general_manager_can_manage_debt_collection(client, session, rbac_tokens
     assert deleted.status_code == 200, deleted.get_json()
 
 
-def test_admins_and_debt_managers_can_permanently_delete_uploaded_records(
-    client, session, admin_token, login_with_otp
+def test_only_admins_and_general_managers_can_permanently_delete_records(
+    client, session, admin_token, rbac_tokens, login_with_otp
 ):
     admin = User.query.filter_by(phone_number="+254721143189").one()
     manager_users = {}
@@ -987,6 +1005,29 @@ def test_admins_and_debt_managers_can_permanently_delete_uploaded_records(
     )
     assert admin_deleted.status_code == 200, admin_deleted.get_json()
 
+    gm_debtor = DebtCollectionDebtor(
+        first_name="General Manager",
+        agent_msisdn="254700000397",
+        agent_no="DC-GM-DELETE",
+        business_name="General Manager Delete Shop",
+    )
+    session.add(gm_debtor)
+    session.flush()
+    gm_loan = DebtCollectionLoan(
+        debtor_id=gm_debtor.id,
+        loan_amount=Decimal("100.00"),
+        amount_paid=Decimal("0.00"),
+        imported_balance=Decimal("100.00"),
+        loan_date=date.today(),
+    )
+    session.add(gm_loan)
+    session.commit()
+    gm_deleted = client.delete(
+        f"/api/debt-collection/loans/{gm_loan.id}/permanent",
+        headers={"Authorization": f"Bearer {rbac_tokens['general_manager']}"},
+    )
+    assert gm_deleted.status_code == 200, gm_deleted.get_json()
+
     bulk_debtor = DebtCollectionDebtor(
         first_name="Bulk",
         agent_msisdn="254700000398",
@@ -1018,16 +1059,13 @@ def test_admins_and_debt_managers_can_permanently_delete_uploaded_records(
     for role, (duplicate_loans, single_loan, user) in loans_by_role.items():
         token = login_with_otp(user.phone_number, "Debt-Delete-Password!")
         headers = {"Authorization": f"Bearer {token}"}
-        deleted = client.delete(
-            f"/api/debt-collection/loans/{duplicate_loans[0].id}/permanent",
-            headers=headers,
-        )
-        assert deleted.status_code == 200, (role, deleted.get_json())
-        not_duplicate = client.delete(
-            f"/api/debt-collection/loans/{single_loan.id}/permanent",
-            headers=headers,
-        )
-        assert not_duplicate.status_code == 403, (role, not_duplicate.get_json())
+        for loan in [*duplicate_loans, single_loan]:
+            denied = client.delete(
+                f"/api/debt-collection/loans/{loan.id}/permanent",
+                headers=headers,
+            )
+            assert denied.status_code == 403, (role, denied.get_json())
+            assert db.session.get(DebtCollectionLoan, loan.id) is not None
 
 
 def debt_collection_status(loan):

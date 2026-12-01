@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Navigate } from 'react-router-dom';
-import { CircleMarker, MapContainer, Polyline, Popup, TileLayer, useMap } from 'react-leaflet';
+import { CircleMarker, MapContainer, Polyline, Popup, TileLayer, Tooltip, useMap } from 'react-leaflet';
 import 'leaflet/dist/leaflet.css';
 import { organizationApi } from '../services/organizationApi';
 import SalesDailyReportForm from './SalesDailyReportForm';
@@ -9,6 +9,9 @@ import './OrganizationPages.css';
 const pageStyle = { display: 'grid', gap: 16, maxWidth: 980, margin: '0 auto', padding: 20 };
 const cardStyle = { background: 'var(--card-bg, #fff)', border: '1px solid #e8e2dc', borderRadius: 12, padding: 18 };
 const errorText = { color: '#b46118' };
+const formatCoordinates = (latitude, longitude) => (
+  `${Number(latitude).toFixed(6)}, ${Number(longitude).toFixed(6)}`
+);
 const asLocalDateTimeInput = (date) => {
   const localDate = new Date(date.getTime() - date.getTimezoneOffset() * 60000);
   return localDate.toISOString().slice(0, 16);
@@ -47,30 +50,67 @@ const statusEvent = (status, error = '') => {
   window.dispatchEvent(new CustomEvent('okoa-location-status', { detail: { status, error } }));
 };
 
+const browserLocationPermission = async () => {
+  if (!navigator.geolocation) return 'unavailable';
+  if (!navigator.permissions?.query) return null;
+  try {
+    const { state } = await navigator.permissions.query({ name: 'geolocation' });
+    return ['granted', 'prompt', 'denied'].includes(state) ? state : null;
+  } catch (error) {
+    if (['TypeError', 'NotSupportedError', 'SecurityError'].includes(error.name)) return null;
+    throw error;
+  }
+};
+
 const requestCurrentPosition = () => new Promise((resolve, reject) => {
   if (!navigator.geolocation) {
     reject(new Error('This browser does not support location services.'));
     return;
   }
   navigator.geolocation.getCurrentPosition(
-    ({ coords }) => resolve({
-      latitude: coords.latitude,
-      longitude: coords.longitude,
-      accuracy_meters: coords.accuracy,
-    }),
+    ({ coords, timestamp }) => {
+      const latitude = Number(coords?.latitude);
+      const longitude = Number(coords?.longitude);
+      const accuracy = Number(coords?.accuracy);
+      if (
+        !Number.isFinite(latitude)
+        || !Number.isFinite(longitude)
+        || latitude < -90
+        || latitude > 90
+        || longitude < -180
+        || longitude > 180
+        || (latitude === 0 && longitude === 0)
+      ) {
+        reject(new Error('The browser returned an invalid location. Move to an open area and try again.'));
+        return;
+      }
+      if (Number.isFinite(timestamp) && Date.now() - timestamp > 60000) {
+        reject(new Error('The browser returned an outdated location. Please try again outdoors.'));
+        return;
+      }
+      resolve({
+        latitude,
+        longitude,
+        accuracy_meters: Number.isFinite(accuracy) && accuracy >= 0 ? accuracy : null,
+      });
+    },
     (error) => {
       const message = error.code === error.PERMISSION_DENIED
         ? 'Location permission was denied. Enable location access in your browser to continue.'
         : error.code === error.TIMEOUT
           ? 'Location lookup timed out. Check your signal and try again.'
           : 'Unable to read your current location.';
-      reject(new Error(message));
+      const locationError = new Error(message);
+      if (error.code === error.PERMISSION_DENIED) {
+        locationError.code = 'LOCATION_PERMISSION_DENIED';
+      }
+      reject(locationError);
     },
-    { enableHighAccuracy: true, maximumAge: 30000, timeout: 20000 },
+    { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 },
   );
 });
 
-export const AgentLocationTracker = ({ isFieldAgent = false }) => {
+export const AgentLocationTracker = ({ isFieldAgent = false, enabled = true, userId }) => {
   const [trackingStatus, setTrackingStatus] = useState('');
   const [trackingError, setTrackingError] = useState('');
 
@@ -82,13 +122,50 @@ export const AgentLocationTracker = ({ isFieldAgent = false }) => {
       return undefined;
     }
 
+    if (!enabled) {
+      window.sessionStorage.removeItem('okoa_location_tracking');
+      setTrackingStatus('Live location sharing is off.');
+      setTrackingError('');
+      const controller = new AbortController();
+      organizationApi.updateAgentLocationPermissionStatus('disabled', controller.signal)
+        .catch((error) => {
+          if (error.name !== 'AbortError') {
+            setTrackingError(error.message);
+            statusEvent('error', error.message);
+          }
+        });
+      return () => controller.abort();
+    }
+
     let active = true;
     let inFlight = false;
+    let lastReportedPermission = null;
+    const lastPingStorageKey = userId
+      ? `okoa_location_last_ping_${userId}`
+      : 'okoa_location_last_ping';
     const controller = new AbortController();
+    const reportPermission = async (permissionStatus) => {
+      if (!permissionStatus || permissionStatus === lastReportedPermission) return;
+      lastReportedPermission = permissionStatus;
+      try {
+        await organizationApi.updateAgentLocationPermissionStatus(
+          permissionStatus,
+          controller.signal,
+        );
+      } catch (error) {
+        lastReportedPermission = null;
+        if (error.name !== 'AbortError') {
+          setTrackingError(error.message);
+          statusEvent('error', error.message);
+        }
+      }
+    };
     const syncAndPing = async () => {
       if (!active || inFlight || document.visibilityState === 'hidden') return;
       inFlight = true;
       try {
+        await reportPermission(await browserLocationPermission());
+        if (!active) return;
         const tracking = await organizationApi.getAgentLocationTrackingStatus();
         if (!active) return;
         if (!tracking.enabled) {
@@ -100,17 +177,21 @@ export const AgentLocationTracker = ({ isFieldAgent = false }) => {
         window.sessionStorage.setItem('okoa_location_tracking', 'enabled');
         setTrackingStatus('Location tracking is active during the administrator schedule.');
         setTrackingError('');
-        const lastPingAt = Number(window.sessionStorage.getItem('okoa_location_last_ping') || 0);
+        const lastPingAt = Number(window.sessionStorage.getItem(lastPingStorageKey) || 0);
         if (Date.now() - lastPingAt < 60000) return;
         const coordinates = await requestCurrentPosition();
         if (!active) return;
+        await reportPermission('granted');
         await organizationApi.pingLocation(coordinates, controller.signal);
         if (!active) return;
-        window.sessionStorage.setItem('okoa_location_last_ping', String(Date.now()));
+        window.sessionStorage.setItem(lastPingStorageKey, String(Date.now()));
         setTrackingStatus(`Location updated at ${new Date().toLocaleTimeString()}.`);
         statusEvent('tracking');
       } catch (error) {
         if (active && error.name !== 'AbortError') {
+          if (error.code === 'LOCATION_PERMISSION_DENIED') {
+            await reportPermission('denied');
+          }
           if (error.code === 'LOCATION_TRACKING_DISABLED') {
             setTrackingStatus('Location tracking is outside its scheduled hours.');
             setTrackingError('');
@@ -135,7 +216,7 @@ export const AgentLocationTracker = ({ isFieldAgent = false }) => {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [isFieldAgent]);
+  }, [enabled, isFieldAgent, userId]);
 
   if (!isFieldAgent || (!trackingStatus && !trackingError)) return null;
   return (
@@ -148,21 +229,11 @@ export const AgentLocationTracker = ({ isFieldAgent = false }) => {
   );
 };
 
-const trackingDays = [
-  ['mon', 'Monday'],
-  ['tue', 'Tuesday'],
-  ['wed', 'Wednesday'],
-  ['thu', 'Thursday'],
-  ['fri', 'Friday'],
-  ['sat', 'Saturday'],
-  ['sun', 'Sunday'],
-];
-
 export const LocationTrackingScheduleSettings = () => {
   const [schedule, setSchedule] = useState({
-    enabled: false,
+    enabled: true,
     timezone: 'Africa/Nairobi',
-    days: [],
+    days: ['mon', 'tue', 'wed', 'thu', 'fri'],
     start_time: '08:00',
     end_time: '17:00',
   });
@@ -202,17 +273,6 @@ export const LocationTrackingScheduleSettings = () => {
     }
   };
 
-  const toggleDay = (day) => {
-    setSchedule((current) => ({
-      ...current,
-      days: current.days.includes(day)
-        ? current.days.filter((value) => value !== day)
-        : trackingDays
-          .map(([value]) => value)
-          .filter((value) => current.days.includes(value) || value === day),
-    }));
-  };
-
   return (
     <section className="admin-card location-schedule-settings" aria-labelledby="location-schedule-title">
       <div className="leave-section-heading">
@@ -225,8 +285,9 @@ export const LocationTrackingScheduleSettings = () => {
         </span>
       </div>
       <p>
-        Location collection runs automatically for active field agents during these recurring hours.
-        GPS permission and an open, visible app are required. Times use Africa/Nairobi.
+        Recurring location collection runs Monday to Friday, 8:00 AM–5:00 PM
+        (Africa/Nairobi). Saturday tracking is not recurring; an authorized manager must enable it
+        for that Saturday. GPS permission and an open, visible app are required.
       </p>
       {loading && <p role="status">Loading schedule…</p>}
       {error && <p className="leave-alert error" role="alert">{error}</p>}
@@ -243,48 +304,10 @@ export const LocationTrackingScheduleSettings = () => {
           />
           Enable automatic tracking during the schedule
         </label>
-        <fieldset className="location-schedule-days" disabled={loading || saving || !schedule.enabled}>
-          <legend>Days of the week</legend>
-          {trackingDays.map(([day, label]) => (
-            <label key={day}>
-              <input
-                type="checkbox"
-                checked={schedule.days.includes(day)}
-                onChange={() => toggleDay(day)}
-              />
-              {label}
-            </label>
-          ))}
-        </fieldset>
-        <div className="leave-form-row">
-          <label>
-            Start time (Africa/Nairobi)
-            <input
-              type="time"
-              value={schedule.start_time}
-              onChange={(event) => setSchedule((current) => ({
-                ...current,
-                start_time: event.target.value,
-              }))}
-              disabled={loading || saving || !schedule.enabled}
-              required
-            />
-          </label>
-          <label>
-            End time (Africa/Nairobi)
-            <input
-              type="time"
-              value={schedule.end_time}
-              onChange={(event) => setSchedule((current) => ({
-                ...current,
-                end_time: event.target.value,
-              }))}
-              disabled={loading || saving || !schedule.enabled}
-              required
-            />
-          </label>
-        </div>
-        <p>Use different start and end times; overnight hours are supported.</p>
+        <p className="location-schedule-hours">
+          Fixed recurring hours: Monday to Friday, 8:00 AM–5:00 PM (Africa/Nairobi).
+          Saturday requires a manager override.
+        </p>
         {message && <p className="location-schedule-success" role="status">{message}</p>}
         <div className="leave-modal-actions">
           <button type="submit" className="leave-primary-button" disabled={loading || saving}>
@@ -296,19 +319,23 @@ export const LocationTrackingScheduleSettings = () => {
   );
 };
 
-export const LocationSharingAdminPanel = () => {
-  const [agents, setAgents] = useState([]);
+export const LocationSharingAdminPanel = ({ agents: providedAgents, updatedAt: providedUpdatedAt } = {}) => {
+  const [loadedAgents, setLoadedAgents] = useState([]);
   const [error, setError] = useState('');
-  const [updatedAt, setUpdatedAt] = useState('');
+  const [loadedUpdatedAt, setLoadedUpdatedAt] = useState('');
+  const hasProvidedAgents = Array.isArray(providedAgents);
+  const agents = hasProvidedAgents ? providedAgents : loadedAgents;
+  const updatedAt = hasProvidedAgents ? providedUpdatedAt : loadedUpdatedAt;
 
   useEffect(() => {
+    if (hasProvidedAgents) return undefined;
     let active = true;
     const refresh = async () => {
       try {
         const result = await organizationApi.getLiveLocations();
         if (active) {
-          setAgents(result.agents || []);
-          setUpdatedAt(result.refreshed_at || '');
+          setLoadedAgents(result.agents || []);
+          setLoadedUpdatedAt(result.refreshed_at || '');
           setError('');
         }
       } catch (requestError) {
@@ -321,31 +348,34 @@ export const LocationSharingAdminPanel = () => {
       active = false;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [hasProvidedAgents]);
 
   const statusLabel = (agent) => {
     if (agent.active_visit) {
       return agent.sharing_status === 'on'
-        ? 'Active field visit · sharing now'
-        : 'Active field visit · awaiting location';
+        ? 'Enabled · active visit'
+        : 'Enabled · awaiting location';
     }
-    if (agent.sharing_status === 'on') return 'Tracking now';
-    if (agent.sharing_status === 'stale') return 'Scheduled · awaiting location';
-    if (agent.override_active && agent.scheduled_enabled) return 'Paused by manager';
-    return 'Outside schedule';
+    if (agent.sharing_status === 'on') return 'Enabled · sharing now';
+    if (agent.sharing_status === 'stale') return 'Enabled · awaiting location';
+    if (agent.override_active && agent.scheduled_enabled) return 'Disabled · paused by manager';
+    if (!agent.scheduled_enabled) return 'Disabled · outside schedule';
+    return 'Disabled';
   };
-  const sharingNow = agents.filter((agent) => agent.sharing_status === 'on').length;
+  const enabledCount = agents.filter((agent) => (
+    agent.sharing_enabled || agent.tracking_enabled || agent.active_visit
+  )).length;
 
   return (
     <section className="location-sharing-admin-panel" style={cardStyle} aria-labelledby="location-sharing-status-title">
-      <h2 id="location-sharing-status-title">Staff live-tracking status</h2>
+      <h2 id="location-sharing-status-title">Field agent live-location status</h2>
       <p>
-        {sharingNow} tracking now · {agents.length - sharingNow} outside schedule or without a recent update.
+        {enabledCount} enabled · {agents.length - enabledCount} disabled.
         {updatedAt ? ` Updated ${new Date(updatedAt).toLocaleTimeString()}.` : ''}
       </p>
       {error && <p style={errorText} role="alert">{error}</p>}
       {!error && agents.length === 0 && <p>No active field agents are currently assigned.</p>}
-      {!error && agents.length > 0 && sharingNow === 0 && <p>No field agents are currently sharing a recent live location.</p>}
+      <p>Enabled status follows the active schedule and manager controls. Agents must allow location access on their devices for a live update.</p>
       {agents.length > 0 && (
         <div className="location-sharing-admin-table-wrap">
           <table className="location-sharing-admin-table">
@@ -716,16 +746,17 @@ const LocationTrailPlayback = ({ points, name, agentId }) => {
             setPlaying((value) => !value);
           }}
           disabled={orderedPoints.length < 2}
-          aria-label={playing ? 'Pause location playback' : 'Play location playback'}
+          aria-label={playing ? `Pause ${name} location playback` : `Play ${name} location playback`}
         >
           {playing ? 'Pause' : 'Play'}
         </button>
         <button type="button" onClick={() => seek(60000)} disabled={currentTime >= lastTime}>Forward 1 minute</button>
         <label>
-          Playback speed{' '}
+          Playback speed for {name}{' '}
           <select
             value={speed}
             onChange={(event) => setSpeed(Number(event.target.value))}
+            aria-label={`Playback speed for ${name}`}
           >
             <option value={1}>1×</option>
             <option value={2}>2×</option>
@@ -834,6 +865,9 @@ const AllAgentLocationPlayback = ({ agents, start, end }) => {
         + ((nextPoint?.latitude ?? previousPoint.latitude) - previousPoint.latitude) * interpolation,
       longitude: previousPoint.longitude
         + ((nextPoint?.longitude ?? previousPoint.longitude) - previousPoint.longitude) * interpolation,
+      territory_name: interpolation < 0.5
+        ? previousPoint.territory_name || nextPoint?.territory_name
+        : nextPoint?.territory_name || previousPoint.territory_name,
       is_simulated: previousPoint.is_simulated || Boolean(nextPoint?.is_simulated),
     };
     const completedRoute = agent.points
@@ -891,10 +925,27 @@ const AllAgentLocationPlayback = ({ agents, start, end }) => {
                     radius={9}
                     pathOptions={{ color, fillColor: color, fillOpacity: 1 }}
                   >
+                    <Tooltip sticky>
+                      <strong>{agent.name}</strong>
+                      <br />
+                      {visibleAgent.position.territory_name || 'Territory not configured'}
+                      <br />
+                      {formatCoordinates(
+                        visibleAgent.position.latitude,
+                        visibleAgent.position.longitude,
+                      )}
+                    </Tooltip>
                     <Popup>
                       <strong>{agent.name}</strong>
                       <br />
                       {agent.department || 'Unassigned'}
+                      <br />
+                      Location: {visibleAgent.position.territory_name || 'Territory not configured'}
+                      <br />
+                      Coordinates: {formatCoordinates(
+                        visibleAgent.position.latitude,
+                        visibleAgent.position.longitude,
+                      )}
                       <br />
                       {new Date(currentTime).toLocaleString()}
                       {visibleAgent.position.is_simulated && (
@@ -975,7 +1026,7 @@ const AllAgentLocationPlayback = ({ agents, start, end }) => {
   );
 };
 
-export const LiveLocationDashboard = () => {
+export const LiveLocationDashboard = ({ hideMap = false, onAgentLocationsChange } = {}) => {
   const [agents, setAgents] = useState([]);
   const [trailByAgent, setTrailByAgent] = useState({});
   const [allAgentHistory, setAllAgentHistory] = useState(null);
@@ -1000,6 +1051,10 @@ export const LiveLocationDashboard = () => {
       .map((agent) => [agent.latitude, agent.longitude]),
     [agents],
   );
+
+  useEffect(() => {
+    onAgentLocationsChange?.(agents);
+  }, [agents, onAgentLocationsChange]);
 
   const receiveLiveLocations = useCallback((data, isStreamUpdate = false) => {
     if (isStreamUpdate) lastStreamUpdateAt.current = Date.now();
@@ -1047,6 +1102,10 @@ export const LiveLocationDashboard = () => {
       setControlBusy(false);
     }
   };
+  const canChangeTracking = Boolean(
+    trackingControl?.schedule_configured
+    && (trackingControl.scheduled_enabled || trackingControl.saturday_available),
+  );
 
   const loadTrail = async (agentId, range = historyRange) => {
     const start = new Date(range.start);
@@ -1198,21 +1257,30 @@ export const LiveLocationDashboard = () => {
     return () => window.clearInterval(timer);
   }, [refreshTrackingControl]);
 
+  const RootElement = hideMap ? 'section' : 'main';
+  const rootStyle = hideMap
+    ? { ...pageStyle, maxWidth: 'none', width: '100%', margin: 0 }
+    : pageStyle;
   return (
-    <main style={pageStyle}>
-      <header>
+    <RootElement style={rootStyle}>
+      {!hideMap && <header>
         <h1>Agent live locations</h1>
-        <p>Scheduled tracking runs automatically for active field agents. Their browser must be signed in, visible, and permitted to access GPS.</p>
+        <p>
+          Sales &amp; Marketing locations update during the weekday work schedule,
+          Monday to Friday, 8:00 AM–5:00 PM. Their browser must be signed in, visible,
+          and permitted to access GPS.
+        </p>
+        <p>Saturday tracking is off by default. A Team Leader, Departmental Manager, or General Manager can enable it for that Saturday; it stops at 5:00 PM.</p>
         <p>Live positions arrive over an authenticated event stream. If it disconnects, the dashboard falls back to a 15-second refresh.</p>
         {updatedAt && <small>Updated {new Date(updatedAt).toLocaleTimeString()}</small>}
-      </header>
+      </header>}
       {error && <p style={errorText} role="alert">{error}</p>}
-      <section aria-label="All-agent location playback" style={cardStyle}>
-        <h2>All-agent location playback</h2>
+      <LocationSharingAdminPanel agents={agents} updatedAt={updatedAt} />
+      {hideMap && <h2>Agent sharing, controls &amp; history</h2>}
+      <section aria-label="Agent movement history" style={cardStyle}>
+        <h2>Agent movement history</h2>
         <p>
-          Load recorded locations for all agents in your management scope. Choose a time to see their
-          positions together; use forward or reverse playback to follow their recorded movement.
-          Positions between GPS updates are interpolated. The live map below continues updating in real time.
+          Review recorded locations for agents in your management scope.
         </p>
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'end', gap: 12, margin: '12px 0' }}>
           <label>
@@ -1266,8 +1334,10 @@ export const LiveLocationDashboard = () => {
           <p>
             {trackingControl.schedule_configured
               ? trackingControl.scheduled_enabled
-              ? `System schedule is active (${trackingControl.timezone || 'Africa/Nairobi'}).`
-                : 'System schedule is currently off. Managers can change tracking during scheduled hours.'
+                ? `Weekday schedule: Monday to Friday, 8:00 AM–5:00 PM (${trackingControl.timezone || 'Africa/Nairobi'}). ${trackingControl.enabled ? 'Tracking is enabled.' : 'Tracking is paused by a manager.'}`
+                : trackingControl.saturday_available
+                  ? 'Saturday work is not recurring. A manager can enable tracking for today until 5:00 PM.'
+                  : 'Weekday tracking is active only between 8:00 AM and 5:00 PM, Monday to Friday.'
               : 'Tracking is off until a system administrator configures a schedule.'}
             {trackingControl.override_active && trackingControl.override_expires_at
               ? ` Your temporary override ends ${new Date(trackingControl.override_expires_at).toLocaleString()}.`
@@ -1277,31 +1347,31 @@ export const LiveLocationDashboard = () => {
             className="leave-secondary-button"
             type="button"
             onClick={toggleTrackingControl}
-            disabled={
-              controlBusy
-              || !trackingControl.schedule_configured
-              || !trackingControl.scheduled_enabled
-            }
+            disabled={controlBusy || !canChangeTracking}
             aria-pressed={trackingControl.enabled}
           >
             {controlBusy
               ? 'Updating…'
-              : trackingControl.enabled
-                ? 'Pause agent tracking'
-                : 'Resume agent tracking'}
+              : trackingControl.saturday_available
+                ? trackingControl.enabled
+                  ? 'End Saturday tracking'
+                  : 'Enable Saturday tracking'
+                : trackingControl.enabled
+                  ? 'Pause agent tracking'
+                  : 'Resume agent tracking'}
           </button>
-          {!trackingControl.scheduled_enabled && trackingControl.schedule_configured && (
-            <p>Tracking follows the administrator schedule outside its active hours.</p>
+          {trackingControl.schedule_configured && (
+            <p>Saturday tracking can be enabled by an authorized manager on Saturday between 8:00 AM and 5:00 PM. It automatically ends at 5:00 PM.</p>
           )}
           {controlError && <p style={errorText} role="alert">{controlError}</p>}
         </section>
       )}
       {controlError && !trackingControl && <p style={errorText} role="alert">{controlError}</p>}
-      {agents.length === 0 && !error && <p>No location updates have been received in the last 24 hours.</p>}
-      {agents.length > 0 && liveMapPoints.length === 0 && !error && <p>No location updates have been received in the last 24 hours.</p>}
-      {liveMapPoints.length > 0 && (
-        <section aria-label="Live agent map" style={cardStyle}>
-          <h2>Live agent map</h2>
+      {agents.length === 0 && !error && <p>No agent location updates have been received in the last 24 hours.</p>}
+      {!hideMap && agents.length > 0 && liveMapPoints.length === 0 && !error && <p>No location updates have been received in the last 24 hours.</p>}
+      {!hideMap && liveMapPoints.length > 0 && (
+        <section aria-label="Live Sales and Marketing representative map" style={cardStyle}>
+          <h2>Live Sales &amp; Marketing representative map</h2>
           <p>Markers show the latest GPS updates. Simulated demo locations are marked and are not live GPS.</p>
           <LocationMap
             points={liveMapPoints}
@@ -1335,10 +1405,21 @@ export const LiveLocationDashboard = () => {
                       fillOpacity: 1,
                     }}
                   >
+                    <Tooltip sticky>
+                      <strong>{agent.name}</strong>
+                      <br />
+                      {agent.territory_name || 'Territory not configured'}
+                      <br />
+                      {formatCoordinates(agent.latitude, agent.longitude)}
+                    </Tooltip>
                     <Popup>
                       <strong>{agent.name}</strong>
                       <br />
                       {agent.department || 'Unassigned'}
+                      <br />
+                      Location: {agent.territory_name || 'Territory not configured'}
+                      <br />
+                      Coordinates: {formatCoordinates(agent.latitude, agent.longitude)}
                       <br />
                       {agent.active_visit ? 'Active field visit · opt-in sharing' : 'Scheduled tracking'}
                       <br />
@@ -1368,19 +1449,12 @@ export const LiveLocationDashboard = () => {
           </small></h2>
           <p>{agent.department || 'Unassigned'}{agent.recorded_at ? ` · ${new Date(agent.recorded_at).toLocaleString()}` : ''}</p>
           {Number.isFinite(agent.latitude) && Number.isFinite(agent.longitude) ? (
-            <>
-              <p>{agent.latitude.toFixed(5)}, {agent.longitude.toFixed(5)}{agent.accuracy_meters ? ` · ±${Math.round(agent.accuracy_meters)} m` : ''}</p>
-              <a
-                href={`https://maps.google.com/?q=${agent.latitude},${agent.longitude}`}
-                target="_blank"
-                rel="noreferrer"
-              >
-                Open latest position in Maps
-              </a>
-            </>
+            <p>{agent.latitude.toFixed(5)}, {agent.longitude.toFixed(5)}{agent.accuracy_meters ? ` · ±${Math.round(agent.accuracy_meters)} m` : ''}</p>
           ) : <p>No location received in the last 24 hours.</p>}
           <button
             type="button"
+            aria-expanded={Boolean(trailByAgent[agent.user_id]?.open)}
+            aria-controls={`agent-location-history-${agent.user_id}`}
             onClick={() => {
               if (trailByAgent[agent.user_id]?.open) {
                 setTrailByAgent((current) => ({
@@ -1392,10 +1466,14 @@ export const LiveLocationDashboard = () => {
               }
             }}
           >
-            {trailByAgent[agent.user_id]?.open ? 'Hide movement trail' : 'View movement history'}
+            {trailByAgent[agent.user_id]?.open ? 'Close history map' : 'Open history map'}
           </button>
           {trailByAgent[agent.user_id]?.open && (
-            <section aria-label={`${agent.name} movement trail`}>
+            <section
+              id={`agent-location-history-${agent.user_id}`}
+              aria-label={`${agent.name} movement history`}
+            >
+              <h3>Movement history · {agent.name}</h3>
               <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'end', gap: 12, margin: '12px 0' }}>
                 <label>
                   From{' '}
@@ -1435,39 +1513,6 @@ export const LiveLocationDashboard = () => {
               )}
             </section>
           )}
-          {agent.trail.length > 1 && (() => {
-            const latitudes = agent.trail.map((point) => point.latitude);
-            const longitudes = agent.trail.map((point) => point.longitude);
-            const minLatitude = Math.min(...latitudes);
-            const maxLatitude = Math.max(...latitudes);
-            const minLongitude = Math.min(...longitudes);
-            const maxLongitude = Math.max(...longitudes);
-            const latitudeSpan = maxLatitude - minLatitude || 0.00001;
-            const longitudeSpan = maxLongitude - minLongitude || 0.00001;
-            const points = agent.trail.map((point) => ({
-              x: 20 + ((point.longitude - minLongitude) / longitudeSpan) * 460,
-              y: 160 - ((point.latitude - minLatitude) / latitudeSpan) * 140,
-            }));
-            return (
-              <>
-                <svg viewBox="0 0 500 180" role="img" aria-label={`${agent.name} travel trail`} style={{ width: '100%', maxHeight: 220, marginTop: 12, background: '#faf7f5', borderRadius: 8 }}>
-                  <polyline points={points.map((point) => `${point.x},${point.y}`).join(' ')} fill="none" stroke="#874b17" strokeWidth="3" />
-                  {points.map((point, index) => (
-                    <circle
-                      key={`${agent.trail[index].recorded_at}-${index}`}
-                      cx={point.x}
-                      cy={point.y}
-                      r="4"
-                      fill={agent.trail[index].is_simulated ? '#bd5e0a' : '#874b17'}
-                    />
-                  ))}
-                </svg>
-                {agent.trail.some((point) => point.is_simulated) && (
-                  <p><strong>Demo data points are not live GPS.</strong></p>
-                )}
-              </>
-            );
-          })()}
           <details>
             <summary>Travel trail ({agent.trail.length} points)</summary>
             <ol>
@@ -1481,6 +1526,6 @@ export const LiveLocationDashboard = () => {
           </details>
         </article>
       ))}
-    </main>
+    </RootElement>
   );
 };

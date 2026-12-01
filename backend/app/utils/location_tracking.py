@@ -14,16 +14,21 @@ from app.utils.organization import get_active_assignment
 
 
 WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+WORKDAY_NAMES = WEEKDAY_NAMES[:5]
 DEFAULT_TIMEZONE = "Africa/Nairobi"
+DEFAULT_START_TIME = "08:00"
+DEFAULT_END_TIME = "17:00"
+SATURDAY_START_TIME = time(8, 0)
+SATURDAY_END_TIME = time(17, 0)
 
 
 def default_policy_dict():
     return {
-        "enabled": False,
+        "enabled": True,
         "timezone": DEFAULT_TIMEZONE,
-        "days": [],
-        "start_time": "08:00",
-        "end_time": "17:00",
+        "days": list(WORKDAY_NAMES),
+        "start_time": DEFAULT_START_TIME,
+        "end_time": DEFAULT_END_TIME,
         "updated_at": None,
     }
 
@@ -33,7 +38,49 @@ def location_tracking_policy():
 
 
 def policy_data(policy=None):
-    return policy.to_dict() if policy else default_policy_dict()
+    if policy is None:
+        return default_policy_dict()
+    data = policy.to_dict()
+    data.update({
+        "timezone": DEFAULT_TIMEZONE,
+        "days": list(WORKDAY_NAMES),
+        "start_time": DEFAULT_START_TIME,
+        "end_time": DEFAULT_END_TIME,
+    })
+    return data
+
+
+def _policy_enabled(policy):
+    return bool(policy.is_enabled) if policy is not None else True
+
+
+def _policy_timezone(policy):
+    return DEFAULT_TIMEZONE
+
+
+def saturday_tracking_window(policy=None, now=None):
+    if not _policy_enabled(policy):
+        return False
+    try:
+        zone = ZoneInfo(_policy_timezone(policy))
+    except ZoneInfoNotFoundError:
+        return False
+    local_now = _utc_datetime(now).astimezone(zone)
+    current_time = local_now.timetz().replace(tzinfo=None)
+    return (
+        local_now.weekday() == 5
+        and SATURDAY_START_TIME <= current_time < SATURDAY_END_TIME
+    )
+
+
+def saturday_tracking_end(policy=None, now=None):
+    zone = ZoneInfo(_policy_timezone(policy))
+    local_now = _utc_datetime(now).astimezone(zone)
+    return datetime.combine(
+        local_now.date(),
+        SATURDAY_END_TIME,
+        tzinfo=zone,
+    ).astimezone(timezone.utc).replace(tzinfo=None)
 
 
 def _utc_datetime(value):
@@ -45,52 +92,38 @@ def _utc_datetime(value):
 
 
 def schedule_is_active(policy, now=None):
-    if not policy or not policy.is_enabled:
+    if not _policy_enabled(policy):
         return False
-    try:
-        zone = ZoneInfo(policy.timezone)
-        start = time.fromisoformat(policy.start_time)
-        end = time.fromisoformat(policy.end_time)
-    except (ValueError, ZoneInfoNotFoundError):
-        return False
-
-    days = set(policy.days or [])
-    if not days:
-        return False
-
+    zone = ZoneInfo(DEFAULT_TIMEZONE)
+    start = time.fromisoformat(DEFAULT_START_TIME)
+    end = time.fromisoformat(DEFAULT_END_TIME)
+    days = set(WORKDAY_NAMES)
     local_now = _utc_datetime(now).astimezone(zone)
+    if local_now.weekday() == 5:
+        return False
     today = WEEKDAY_NAMES[local_now.weekday()]
-    previous_day = WEEKDAY_NAMES[(local_now.weekday() - 1) % 7]
     current_time = local_now.timetz().replace(tzinfo=None)
-    if start < end:
-        return today in days and start <= current_time < end
-    return (
-        (today in days and current_time >= start)
-        or (previous_day in days and current_time < end)
-    )
+    return today in days and start <= current_time < end
 
 
 def next_schedule_boundary(policy, now=None):
-    if not policy or not policy.is_enabled or not policy.days:
+    if not _policy_enabled(policy):
         return None
-    try:
-        zone = ZoneInfo(policy.timezone)
-        start = time.fromisoformat(policy.start_time)
-        end = time.fromisoformat(policy.end_time)
-    except (ValueError, ZoneInfoNotFoundError):
-        return None
+    zone = ZoneInfo(DEFAULT_TIMEZONE)
+    start = time.fromisoformat(DEFAULT_START_TIME)
+    end = time.fromisoformat(DEFAULT_END_TIME)
+    days = set(WORKDAY_NAMES)
 
     now_utc = _utc_datetime(now)
     local_today = now_utc.astimezone(zone).date()
-    selected_days = set(policy.days or [])
+    selected_days = days
     candidates = set()
     for offset in range(-1, 9):
         day = local_today + timedelta(days=offset)
         if WEEKDAY_NAMES[day.weekday()] not in selected_days:
             continue
         start_local = datetime.combine(day, start, tzinfo=zone)
-        end_day = day + timedelta(days=1) if end <= start else day
-        end_local = datetime.combine(end_day, end, tzinfo=zone)
+        end_local = datetime.combine(day, end, tzinfo=zone)
         candidates.add(start_local.astimezone(timezone.utc))
         candidates.add(end_local.astimezone(timezone.utc))
 
@@ -183,17 +216,23 @@ def _scope_override(scopes, now, overrides_by_scope=None):
 
 def _tracking_state(policy, now_utc, override):
     scheduled_enabled = schedule_is_active(policy, now_utc)
-    enabled = (
-        bool(override.is_enabled)
-        if scheduled_enabled and override
-        else scheduled_enabled
+    saturday_available = saturday_tracking_window(policy, now_utc)
+    override_active = bool(override and (scheduled_enabled or saturday_available))
+    saturday_override_active = bool(override and saturday_available)
+    enabled = bool(override.is_enabled) if override_active else scheduled_enabled
+    next_boundary = (
+        override.expires_at if saturday_override_active
+        else next_schedule_boundary(policy, now_utc)
     )
-    next_boundary = next_schedule_boundary(policy, now_utc) if policy else None
     return {
         "enabled": enabled,
         "scheduled_enabled": scheduled_enabled,
-        "schedule_configured": bool(policy and policy.is_enabled),
-        "override_active": bool(scheduled_enabled and override),
+        "schedule_configured": _policy_enabled(policy),
+        "override_active": override_active,
+        "saturday_available": saturday_available,
+        "saturday_override_active": saturday_override_active,
+        "override_expires_at": override.expires_at.isoformat()
+        if override_active and override and override.expires_at else None,
         "next_transition_at": next_boundary.isoformat() if next_boundary else None,
     }
 
@@ -278,7 +317,6 @@ def tracking_states_for_agents(agents, policy=None, now=None):
 def tracking_state_for_scope(scope, policy=None, now=None):
     policy = policy if policy is not None else location_tracking_policy()
     now_utc = _utc_datetime(now)
-    scheduled_enabled = schedule_is_active(policy, now_utc)
     now_naive = now_utc.replace(tzinfo=None)
     if scope["type"] == "team":
         scopes = [
@@ -294,24 +332,9 @@ def tracking_state_for_scope(scope, policy=None, now=None):
     else:
         scopes = [("organization", 0, 1)]
     override = _scope_override(scopes, now_naive)
-    enabled = (
-        bool(override.is_enabled)
-        if scheduled_enabled and override
-        else scheduled_enabled
-    )
-    next_boundary = next_schedule_boundary(policy, now_utc) if policy else None
-    transition = (
-        override.expires_at
-        if scheduled_enabled and override
-        else next_boundary
-    )
+    state = _tracking_state(policy, now_utc, override)
     return {
         "scope": scope,
-        "enabled": enabled,
-        "scheduled_enabled": scheduled_enabled,
-        "schedule_configured": bool(policy and policy.is_enabled),
-        "timezone": policy.timezone if policy else DEFAULT_TIMEZONE,
-        "override_active": bool(scheduled_enabled and override),
-        "override_expires_at": override.expires_at.isoformat() if override else None,
-        "next_transition_at": transition.isoformat() if transition else None,
+        **state,
+        "timezone": _policy_timezone(policy),
     }

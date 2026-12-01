@@ -1,19 +1,40 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { organizationApi } from '../services/organizationApi';
 
-const requestPosition = () => new Promise((resolve, reject) => {
+export const requestVisitPosition = () => new Promise((resolve, reject) => {
   if (!navigator.geolocation) {
     reject(new Error('This browser does not support location services.'));
     return;
   }
   navigator.geolocation.getCurrentPosition(
-    ({ coords }) => resolve({
-      latitude: coords.latitude,
-      longitude: coords.longitude,
-      accuracy_meters: coords.accuracy,
-    }),
+    ({ coords, timestamp }) => {
+      const latitude = Number(coords?.latitude);
+      const longitude = Number(coords?.longitude);
+      const accuracy = Number(coords?.accuracy);
+      if (
+        !Number.isFinite(latitude)
+        || !Number.isFinite(longitude)
+        || latitude < -90
+        || latitude > 90
+        || longitude < -180
+        || longitude > 180
+        || (latitude === 0 && longitude === 0)
+      ) {
+        reject(new Error('The browser returned an invalid location. Move to an open area and try again.'));
+        return;
+      }
+      if (Number.isFinite(timestamp) && Date.now() - timestamp > 60000) {
+        reject(new Error('The browser returned an outdated location. Please try again outdoors.'));
+        return;
+      }
+      resolve({
+        latitude,
+        longitude,
+        accuracy_meters: Number.isFinite(accuracy) && accuracy >= 0 ? accuracy : null,
+      });
+    },
     (error) => reject(new Error(error.code === error.PERMISSION_DENIED
-      ? 'Location permission was denied. Allow location access to start this visit.'
+      ? 'Location permission was denied. Allow location access to record this field visit.'
       : error.code === error.TIMEOUT
         ? 'Location lookup timed out. Check your signal and try again.'
         : 'Unable to read your current location.')),
@@ -32,7 +53,7 @@ export default function ActiveFieldVisitLocation({ enabled, endSignal = 0 }) {
   const sendPosition = useCallback(async () => {
     if (!activeRef.current || document.visibilityState === 'hidden') return;
     try {
-      const position = await requestPosition();
+      const position = await requestVisitPosition();
       if (!activeRef.current || document.visibilityState === 'hidden') return;
       await organizationApi.pingLocation(position, undefined, 'active_visit');
       setMessage(`Visit location shared at ${new Date().toLocaleTimeString()}.`);
@@ -66,7 +87,7 @@ export default function ActiveFieldVisitLocation({ enabled, endSignal = 0 }) {
     try {
       // This call is made directly from the agent's click, so the browser
       // permission prompt is explicit and never invoked by a background timer.
-      const position = await requestPosition();
+      const position = await requestVisitPosition();
       await organizationApi.setActiveFieldVisit('start');
       activeRef.current = true;
       setActive(true);

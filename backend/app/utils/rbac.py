@@ -9,9 +9,7 @@ from app.models import Role, RolePermission, User, UserRole
 ROLE_TIERS = {
     "EMPLOYEE": 1,
     "MANAGER": 2,
-    "HR_ADMIN": 3,
-    "SYSTEM_ADMIN": 3,
-    "SUPER_ADMIN": 4,
+    "SYSTEM_ADMIN": 4,
 }
 SUPERUSER_TIER = 4
 
@@ -61,15 +59,12 @@ def normalize_role(value):
         return "EMPLOYEE"
     normalized = str(value).strip().replace("-", "_").replace(" ", "_").upper()
     aliases = {
-        "SUPER_ADMIN": "SUPER_ADMIN",
-        "SUPERADMIN": "SUPER_ADMIN",
-        "SUPERUSER": "SUPER_ADMIN",
+        "SUPER_ADMIN": "SYSTEM_ADMIN",
+        "SUPERADMIN": "SYSTEM_ADMIN",
+        "SUPERUSER": "SYSTEM_ADMIN",
         "SYSTEM_ADMIN": "SYSTEM_ADMIN",
         "SYSTEMADMIN": "SYSTEM_ADMIN",
         "SYSTEM_ADMINISTRATOR": "SYSTEM_ADMIN",
-        "HR_ADMIN": "HR_ADMIN",
-        "HRADMIN": "HR_ADMIN",
-        "HR_ADMINISTRATOR": "HR_ADMIN",
         "EMP": "EMPLOYEE",
         "EMPLOYEE": "EMPLOYEE",
         "STAFF": "EMPLOYEE",
@@ -77,30 +72,21 @@ def normalize_role(value):
         "MANAGER": "MANAGER",
     }
     canonical = aliases.get(normalized, normalized)
-    if canonical in {"EMPLOYEE", "MANAGER", "HR_ADMIN", "SYSTEM_ADMIN", "SUPER_ADMIN"}:
+    if canonical in {"EMPLOYEE", "MANAGER", "SYSTEM_ADMIN"}:
         return canonical
     return "EMPLOYEE"
 
 
 def is_super_admin(user):
-    """Return whether a user is the protected super-admin account."""
-    if not user:
-        return False
-    role = normalize_role(getattr(user, "role", None))
-    return bool(getattr(user, "is_superuser", False) or role == "SUPER_ADMIN")
+    """Compatibility alias for the single System Administrator role."""
+    return is_system_admin(user)
 
 
 def is_system_admin(user):
     if not user:
         return False
     role = normalize_role(getattr(user, "role", None))
-    return bool(role in {"SYSTEM_ADMIN", "SUPER_ADMIN"} or getattr(user, "is_superuser", False))
-
-
-def is_hr_admin(user):
-    if not user:
-        return False
-    return normalize_role(getattr(user, "role", None)) == "HR_ADMIN"
+    return bool(role == "SYSTEM_ADMIN" or getattr(user, "is_superuser", False))
 
 
 def _forbidden(message="Insufficient permissions"):
@@ -110,10 +96,8 @@ def _forbidden(message="Insufficient permissions"):
 def user_tier(user):
     """Return the authoritative RBAC tier for a database user."""
     role = normalize_role(getattr(user, "role", None))
-    if role == "SUPER_ADMIN":
+    if is_system_admin(user):
         return SUPERUSER_TIER
-    if role in {"SYSTEM_ADMIN", "HR_ADMIN"}:
-        return ROLE_TIERS.get(role, 3)
     return ROLE_TIERS.get(role, 0)
 
 
@@ -225,7 +209,7 @@ def self_or_manager(view):
         if not target or (
             target.id != identity
             and target.manager_id != identity
-            and actor_role not in {"HR_ADMIN", "SYSTEM_ADMIN"}
+            and actor_role != "SYSTEM_ADMIN"
         ):
             return _forbidden()
         return view(*args, **kwargs)
@@ -268,7 +252,7 @@ def require_scope(scope):
                 requested_scope in {"team", "org"}
                 and (
                     is_system_admin(actor)
-                    or (has_permission and is_hr_admin(actor))
+                    or (has_permission and is_system_admin(actor))
                 )
             )
             if requested_scope == "mine":

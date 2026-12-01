@@ -13,6 +13,7 @@ from app.extensions import db
 from app.models import (
     AgentLocation,
     AgentLocationOverride,
+    AgentLocationPermission,
     AgentLocationPolicy,
     AgentLocationSharing,
     Client,
@@ -20,6 +21,8 @@ from app.models import (
     DepartmentAssignmentHistory,
     Role,
     SalesDailyReport,
+    SalesTrackingPing,
+    SalesTrackingTerritory,
     User,
     UserRole,
 )
@@ -39,19 +42,24 @@ from app.utils.organization import (
     validate_reporting_manager,
 )
 from app.utils.location_tracking import (
+    DEFAULT_END_TIME,
+    DEFAULT_START_TIME,
     DEFAULT_TIMEZONE,
-    WEEKDAY_NAMES,
+    WORKDAY_NAMES,
     location_tracking_policy,
     manager_location_scope,
     next_schedule_boundary,
     policy_data,
+    saturday_tracking_end,
+    saturday_tracking_window,
     schedule_is_active,
     tracking_state_for_agent,
     tracking_state_for_scope,
     tracking_states_for_agents,
 )
 from app.utils.department_pages import department_pages_for
-from app.utils.rbac import is_hr_admin, is_system_admin
+from app.utils.rbac import is_system_admin
+from app.telemetry.sales_live_tracking import territory_for_agent_point
 
 
 organization_bp = Blueprint("organization", __name__, url_prefix="/api/organization")
@@ -191,7 +199,7 @@ def transfer_candidates():
     actor_assignment = get_active_assignment(actor.id)
     if not (
         is_system_admin(actor)
-        or is_hr_admin(actor)
+        or is_system_admin(actor)
         or (
             actor_assignment
             and actor_assignment.organizational_role
@@ -203,7 +211,7 @@ def transfer_candidates():
     if (
         actor_assignment
         and actor_assignment.organizational_role in {"department_manager", "team_leader"}
-        and not (is_system_admin(actor) or is_hr_admin(actor))
+        and not (is_system_admin(actor) or is_system_admin(actor))
     ):
         query = query.filter(User.department_id == actor_assignment.department_id)
         if actor_assignment.organizational_role == "team_leader":
@@ -319,9 +327,9 @@ def transfer_department(user_id=None):
     if (
         organizational_role == "department_manager"
         and actor_position != "general_manager"
-        and not (is_system_admin(actor) or is_hr_admin(actor))
+        and not (is_system_admin(actor) or is_system_admin(actor))
     ):
-        return _error("Only General Management or HR can assign a Department Manager", 403, "FORBIDDEN")
+        return _error("Only General Management or Administration can assign a Department Manager", 403, "FORBIDDEN")
     if (
         actor_position == "team_leader"
         and organizational_role != "field_agent"
@@ -419,6 +427,8 @@ def record_location_ping():
     longitude = _valid_coordinate(payload.get("longitude"), -180, 180)
     if latitude is None or longitude is None:
         return _error("Valid latitude and longitude are required")
+    if latitude == 0 and longitude == 0:
+        return _error("A valid GPS location is required; null-island coordinates are not accepted")
     accuracy = _valid_accuracy(payload.get("accuracy_meters"))
     if payload.get("accuracy_meters") is not None and accuracy is None:
         return _error("accuracy_meters must be between 0 and 100000")
@@ -441,15 +451,36 @@ def record_location_ping():
             "RATE_LIMITED",
         )
     cleanup_expired_locations()
+    is_sales_assignment = (
+        "sales" in assignment.department_name.casefold()
+        or "marketing" in assignment.department_name.casefold()
+    )
+    territory = territory_for_agent_point(
+        assignment.department_id,
+        actor.manager_id,
+        longitude,
+        latitude,
+    ) if is_sales_assignment else None
     location = AgentLocation(
         user_id=actor.id,
         department_id=assignment.department_id,
+        territory_id=territory.id if territory else None,
         latitude=latitude,
         longitude=longitude,
         accuracy_meters=accuracy,
         recorded_at=now,
     )
     db.session.add(location)
+    if is_sales_assignment:
+        db.session.add(SalesTrackingPing(
+            user_id=actor.id,
+            department_id=assignment.department_id,
+            territory_id=territory.id if territory else None,
+            latitude=latitude,
+            longitude=longitude,
+            recorded_at=now,
+            activity_status="IDLE",
+        ))
     try:
         db.session.commit()
     except SQLAlchemyError:
@@ -484,6 +515,61 @@ def get_location_sharing_status():
             "active_visit_started_at": sharing.updated_at.isoformat()
             if active_visit else None,
             "updated_at": None,
+        },
+        "error": None,
+    })
+
+
+@organization_bp.put("/agent/location-permission")
+@jwt_required()
+def update_agent_location_permission():
+    actor = _actor()
+    if (
+        not actor
+        or not actor.is_currently_active()
+        or actor.account_status != "approved"
+        or not _active_field_agent(actor)
+    ):
+        return _error("Only active field agents can report location permission", 403, "FORBIDDEN")
+    payload = request.get_json(silent=True)
+    permission_status = payload.get("permission_status") if isinstance(payload, dict) else None
+    if (
+        not isinstance(permission_status, str)
+        or permission_status not in {"granted", "prompt", "denied", "unavailable", "disabled"}
+    ):
+        return _error(
+            "permission_status must be granted, prompt, denied, unavailable, or disabled",
+            422,
+            "VALIDATION_ERROR",
+        )
+    permission = AgentLocationPermission.query.filter_by(user_id=actor.id).one_or_none()
+    if permission is None:
+        permission = AgentLocationPermission(
+            user_id=actor.id,
+            permission_status=permission_status,
+        )
+        db.session.add(permission)
+    else:
+        if permission.permission_status == permission_status:
+            return jsonify({
+                "data": {
+                    "permission_status": permission.permission_status,
+                    "updated_at": permission.updated_at.isoformat(),
+                },
+                "error": None,
+            })
+        permission.permission_status = permission_status
+    permission.updated_at = datetime.utcnow()
+    try:
+        db.session.commit()
+    except SQLAlchemyError:
+        db.session.rollback()
+        current_app.logger.exception("Unable to update agent location permission status")
+        return _error("Unable to update location permission status", 500, "LOCATION_PERMISSION_FAILED")
+    return jsonify({
+        "data": {
+            "permission_status": permission.permission_status,
+            "updated_at": permission.updated_at.isoformat(),
         },
         "error": None,
     })
@@ -564,19 +650,22 @@ def set_location_tracking_schedule():
     if (
         not isinstance(days, list)
         or any(not isinstance(day, str) for day in days)
-        or any(day not in WEEKDAY_NAMES for day in days)
+        or any(day not in WORKDAY_NAMES for day in days)
         or len(days) != len(set(days))
-        or (enabled and not days)
+        or set(days) != set(WORKDAY_NAMES)
     ):
-        return _error("days must contain unique weekday codes; an enabled schedule needs at least one day")
+        return _error(
+            "The recurring schedule must include Monday through Friday; Saturday tracking is manager-enabled for that day"
+        )
     if (
         not isinstance(start_time, str)
         or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", start_time)
         or not isinstance(end_time, str)
         or not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", end_time)
-        or start_time == end_time
+        or start_time != DEFAULT_START_TIME
+        or end_time != DEFAULT_END_TIME
     ):
-        return _error("start_time and end_time must be different 24-hour HH:MM values")
+        return _error("The recurring schedule is fixed at 08:00–17:00 Africa/Nairobi")
     if timezone_name != DEFAULT_TIMEZONE:
         return _error(f"timezone must be {DEFAULT_TIMEZONE}")
 
@@ -587,9 +676,9 @@ def set_location_tracking_schedule():
         db.session.add(policy)
     policy.is_enabled = enabled
     policy.timezone = timezone_name
-    policy.days = days
-    policy.start_time = start_time
-    policy.end_time = end_time
+    policy.days = list(WORKDAY_NAMES)
+    policy.start_time = DEFAULT_START_TIME
+    policy.end_time = DEFAULT_END_TIME
     policy.updated_by_id = actor.id
     policy.updated_at = now
     try:
@@ -624,8 +713,9 @@ def get_location_tracking_control():
             403,
             "FORBIDDEN",
         )
+    now = datetime.utcnow()
     return jsonify({
-        "data": tracking_state_for_scope(scope),
+        "data": tracking_state_for_scope(scope, now=now),
         "error": None,
     })
 
@@ -648,19 +738,29 @@ def set_location_tracking_control():
         return _error("enabled must be true or false")
 
     policy = location_tracking_policy()
-    if not policy or not policy.is_enabled:
+    if policy is not None and not policy.is_enabled:
         return _error("The system administrator must configure and enable a schedule first", 409, "LOCATION_SCHEDULE_DISABLED")
     now = datetime.utcnow()
-    if payload["enabled"] and not schedule_is_active(policy, now):
-        return _error("Tracking cannot be turned on outside the configured schedule", 409, "LOCATION_OUTSIDE_SCHEDULE")
-    expires_at = next_schedule_boundary(policy, now)
-    if expires_at is None:
-        return _error("The tracking schedule has no upcoming transition", 409, "LOCATION_SCHEDULE_INVALID")
-
+    scheduled_enabled = schedule_is_active(policy, now)
+    saturday_override = not scheduled_enabled and saturday_tracking_window(policy, now)
     override = AgentLocationOverride.query.filter_by(
         scope_type=scope["type"],
         scope_id=scope["id"],
     ).one_or_none()
+    if not scheduled_enabled and not saturday_override:
+        return _error("Tracking can only be changed during the weekday schedule or Saturday work hours", 409, "LOCATION_OUTSIDE_SCHEDULE")
+    if not scheduled_enabled and not payload["enabled"] and not (
+        override and override.expires_at > now and override.is_enabled
+    ):
+        return _error("Saturday tracking is not enabled for this scope", 409, "SATURDAY_TRACKING_NOT_ENABLED")
+    expires_at = (
+        saturday_tracking_end(policy, now)
+        if saturday_override
+        else next_schedule_boundary(policy, now)
+    )
+    if expires_at is None:
+        return _error("The tracking schedule has no upcoming transition", 409, "LOCATION_SCHEDULE_INVALID")
+
     if override is None:
         override = AgentLocationOverride(
             scope_type=scope["type"],
@@ -678,7 +778,7 @@ def set_location_tracking_control():
         current_app.logger.exception("Unable to update the manager tracking override")
         return _error("Unable to update the tracking control", 500, "LOCATION_CONTROL_FAILED")
     return jsonify({
-        "data": tracking_state_for_scope(scope),
+        "data": tracking_state_for_scope(scope, now=now),
         "error": None,
     })
 
@@ -704,7 +804,7 @@ def get_live_locations():
     if not (
         actor.is_superuser
         or is_system_admin(actor)
-        or is_hr_admin(actor)
+        or is_system_admin(actor)
         or is_company_wide_manager
     ):
         if actor_assignment and actor_assignment.organizational_role == "team_leader":
@@ -721,6 +821,7 @@ def get_live_locations():
         for row in (
             db.session.query(DepartmentAssignmentHistory.user_id)
             .join(User, User.id == DepartmentAssignmentHistory.user_id)
+            .join(Department, Department.id == DepartmentAssignmentHistory.department_id)
             .join(
                 UserRole,
                 (UserRole.user_id == DepartmentAssignmentHistory.user_id)
@@ -732,6 +833,10 @@ def get_live_locations():
                 DepartmentAssignmentHistory.ended_at.is_(None),
                 DepartmentAssignmentHistory.organizational_role == "field_agent",
                 DepartmentAssignmentHistory.department_id == User.department_id,
+                or_(
+                    Department.name.ilike("%sales%"),
+                    Department.name.ilike("%marketing%"),
+                ),
                 DepartmentAssignmentHistory.role_name == Role.name,
                 User.is_active.is_(True),
                 User.is_archived.is_(False),
@@ -765,6 +870,14 @@ def get_live_locations():
         .limit(5000)
         .all()
     ) if user_ids else []
+    territory_ids = {
+        location.territory_id for location in locations if location.territory_id
+    }
+    territory_names = dict(
+        db.session.query(SalesTrackingTerritory.id, SalesTrackingTerritory.name)
+        .filter(SalesTrackingTerritory.id.in_(territory_ids))
+        .all()
+    ) if territory_ids else {}
     latest_by_user = {}
     latest_real_by_user = {}
     trails = {}
@@ -820,6 +933,8 @@ def get_live_locations():
             if visit_sharing else None,
             "latitude": latest.latitude if latest else None,
             "longitude": latest.longitude if latest else None,
+            "territory_name": territory_names.get(latest.territory_id)
+            if latest and latest.territory_id else None,
             "accuracy_meters": latest.accuracy_meters if latest else None,
             "is_simulated": latest.is_simulated if latest else False,
             "recorded_at": latest.recorded_at.isoformat() if latest else None,
@@ -843,6 +958,8 @@ def get_live_locations():
                 {
                     "latitude": point.latitude,
                     "longitude": point.longitude,
+                    "territory_name": territory_names.get(point.territory_id)
+                    if point.territory_id else None,
                     "recorded_at": point.recorded_at.isoformat(),
                     "is_simulated": point.is_simulated,
                 }
@@ -921,6 +1038,10 @@ def get_agent_location_trail(user_id):
         not target
         or not target_assignment
         or target_assignment.organizational_role != "field_agent"
+        or not any(
+            department_term in target_assignment.department_name.casefold()
+            for department_term in ("sales", "marketing")
+        )
         or target_assignment.department_id != target.department_id
         or not target_assignment.role_id
         or not _assignment_role_matches(target, target_assignment.role_name)
@@ -930,7 +1051,7 @@ def get_agent_location_trail(user_id):
     actor_assignment = get_active_assignment(actor.id)
     company_wide = bool(
         is_system_admin(actor)
-        or is_hr_admin(actor)
+        or is_system_admin(actor)
         or (
             actor_assignment
             and actor_assignment.organizational_role == "general_manager"
@@ -1000,6 +1121,12 @@ def get_agent_location_trail(user_id):
         .limit(1500)
         .all()
     )
+    territory_ids = {point.territory_id for point in points if point.territory_id}
+    territory_names = dict(
+        db.session.query(SalesTrackingTerritory.id, SalesTrackingTerritory.name)
+        .filter(SalesTrackingTerritory.id.in_(territory_ids))
+        .all()
+    ) if territory_ids else {}
     return jsonify({
         "data": {
             "user_id": target.id,
@@ -1012,6 +1139,8 @@ def get_agent_location_trail(user_id):
                 {
                     "latitude": point.latitude,
                     "longitude": point.longitude,
+                    "territory_name": territory_names.get(point.territory_id)
+                    if point.territory_id else None,
                     "accuracy_meters": point.accuracy_meters,
                     "is_simulated": point.is_simulated,
                     "recorded_at": point.recorded_at.isoformat(),
@@ -1171,7 +1300,7 @@ def reports_for_department(department_id):
     assignment = get_active_assignment(actor.id)
     is_company_wide = (
         is_system_admin(actor)
-        or is_hr_admin(actor)
+        or is_system_admin(actor)
         or bool(
             assignment
             and assignment.organizational_role == "general_manager"

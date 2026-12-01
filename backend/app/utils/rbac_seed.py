@@ -12,8 +12,13 @@ def load_rbac_policy():
     with POLICY_FILE.open(encoding="utf-8") as policy_file:
         policy = json.load(policy_file)
 
-    if set(policy) != {"customer_care", "debt_collection", "sales"}:
-        raise ValueError("RBAC policy must define exactly the three specified roles")
+    if set(policy) != {
+        "customer_care",
+        "debt_collection",
+        "office_staff",
+        "sales",
+    }:
+        raise ValueError("RBAC policy must define all four department staff categories")
     for role_name, rules in policy.items():
         if set(rules) != {"allow", "deny"}:
             raise ValueError(f"Invalid allow/deny policy for {role_name}")

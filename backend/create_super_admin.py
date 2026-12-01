@@ -20,12 +20,12 @@ def ensure_super_admin(email=DEFAULT_EMAIL, password=DEFAULT_PASSWORD, phone_num
                     employee_id="HR-0001",
                     full_name="System Administrator",
                     employee_name="System Administrator",
-                    job_position_title="HR Administrator",
+                    job_position_title="System Administrator",
                     employer="Okoa Float Ltd",
                     email=email,
                     phone_number=phone_number,
                     department="HR",
-                    role="SUPER_ADMIN",
+                    role="SYSTEM_ADMIN",
                     hire_date=date.today(),
                     is_active=True,
                     is_superuser=True,
@@ -35,7 +35,7 @@ def ensure_super_admin(email=DEFAULT_EMAIL, password=DEFAULT_PASSWORD, phone_num
                 db.session.add(user)
             user.email = email
             user.phone_number = phone_number
-            user.role = "SUPER_ADMIN"
+            user.role = "SYSTEM_ADMIN"
             user.department = "HR"
             user.is_active = True
             user.is_superuser = True
@@ -45,13 +45,13 @@ def ensure_super_admin(email=DEFAULT_EMAIL, password=DEFAULT_PASSWORD, phone_num
             user.employee_name = user.employee_name or user.full_name
             user.set_password(password)
             db.session.commit()
-            print("Super admin ready:")
+            print("System Administrator ready:")
             print(f"  email:    {user.email}")
             print(f"  password: {password}")
             print(f"  role:     {user.role}")
-            print(f"  superuser: {user.is_superuser}")
+            print(f"  protected account: {user.is_superuser}")
         except Exception as exc:
-            print(f"Super admin bootstrap deferred until the schema is migrated: {exc}")
+            print(f"System Administrator bootstrap deferred until the schema is migrated: {exc}")
 
 
 if __name__ == "__main__":

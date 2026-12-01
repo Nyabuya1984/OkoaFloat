@@ -1,7 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { lazy, Suspense, useEffect, useState } from 'react';
 import { Eye, EyeOff, Key } from 'react-feather';
 import './App.css';
-import AuthenticatedRoutes from './components/AuthenticatedRoutes';
 import { BrowserRouter } from 'react-router-dom';
 import {
   beginAdminUserAccess,
@@ -16,6 +15,7 @@ import {
 } from './services/authStorage';
 import { isRolePreviewEnabled, normalizeRole, ROLE_PREVIEW_OPTIONS } from './navigation';
 
+const AuthenticatedRoutes = lazy(() => import('./components/AuthenticatedRoutes'));
 const API_ORIGIN = process.env.REACT_APP_API_URL || '';
 const AUTH_API_BASE = `${API_ORIGIN}/api/auth`;
 
@@ -62,7 +62,7 @@ const normalizeUser = (user = {}) => {
 
   return {
     ...user,
-    role: String(user.role || 'employee').trim().replace(/-/g, '_').toLowerCase(),
+    role: normalizeRole(user.role),
     department: departmentName,
     department_name: departmentName,
     organizational_role: String(organizationalRole).trim().toLowerCase(),
@@ -88,12 +88,10 @@ function App() {
   const [showLoginPassword, setShowLoginPassword] = useState(false);
   const [loginOtp, setLoginOtp] = useState('');
   const [loginOtpSent, setLoginOtpSent] = useState(false);
-  const [loginResendCountdown, setLoginResendCountdown] = useState(0);
   const [registration, setRegistration] = useState(emptyRegistration);
   const [registrationOtp, setRegistrationOtp] = useState('');
   const [registrationOtpEmail, setRegistrationOtpEmail] = useState('');
   const [registrationOtpSent, setRegistrationOtpSent] = useState(false);
-  const [registrationResendCountdown, setRegistrationResendCountdown] = useState(0);
   const [resetPassword, setResetPassword] = useState('');
   const [resetOtp, setResetOtp] = useState('');
   const [recoveryEmail, setRecoveryEmail] = useState('');
@@ -101,7 +99,6 @@ function App() {
   const [resetOtpSent, setResetOtpSent] = useState(false);
   const [showResetPassword, setShowResetPassword] = useState(false);
   const [resetPhone, setResetPhone] = useState('');
-  const [resetResendCountdown, setResetResendCountdown] = useState(0);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState(null);
   const [rolePreview, setRolePreview] = useState(() => {
@@ -141,20 +138,6 @@ function App() {
     }
   };
 
-  useEffect(() => {
-    if (
-      loginResendCountdown <= 0
-      && registrationResendCountdown <= 0
-      && resetResendCountdown <= 0
-    ) return undefined;
-    const timer = window.setInterval(() => {
-      setLoginResendCountdown((value) => Math.max(0, value - 1));
-      setRegistrationResendCountdown((value) => Math.max(0, value - 1));
-      setResetResendCountdown((value) => Math.max(0, value - 1));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [loginResendCountdown, registrationResendCountdown, resetResendCountdown]);
-
   const showMessage = (type, text) => setMessage({ type, text });
   const clearMessage = () => setMessage(null);
 
@@ -163,9 +146,30 @@ function App() {
     return [/^07\d{8}$/, /^01\d{8}$/, /^254[17]\d{8}$/, /^[17]\d{8}$/].some((pattern) => pattern.test(cleaned));
   };
 
-  const saveSession = (data) => {
+  const saveSession = async (data) => {
     saveAuthSession(data);
-    setCurrentUser(normalizeUser(data.user));
+    setAuthRestoring(true);
+    try {
+      const response = await fetch(`${AUTH_API_BASE}/me`, {
+        cache: 'no-store',
+        headers: { Authorization: `Bearer ${getAuthToken()}`, 'Cache-Control': 'no-cache' },
+      });
+      const profile = await readJsonResponse(response, 'Your account could not be loaded.');
+      if (!response.ok || !profile.user) {
+        throw new Error(apiError(profile, 'Unable to load your workspace.'));
+      }
+      const user = normalizeUser(profile.user);
+      saveDashboardRole(user.role);
+      if (
+        user.active_assignment.organizational_role === 'team_leader'
+        && window.location.pathname !== '/dashboard'
+      ) {
+        window.history.replaceState(window.history.state, '', '/dashboard');
+      }
+      setCurrentUser(user);
+    } finally {
+      setAuthRestoring(false);
+    }
   };
 
   useEffect(() => {
@@ -229,7 +233,6 @@ function App() {
       const data = await readJsonResponse(response, 'Unable to sign in. The authentication service did not return valid JSON.');
       if (!response.ok) throw new Error(apiError(data, 'Unable to sign in.'));
       setLoginOtpSent(true);
-      setLoginResendCountdown(60);
       showMessage(data.sms_sent === false ? 'error' : 'success', data.message || 'Verification code request completed.');
     } catch (error) {
       showMessage('error', error instanceof TypeError ? 'Cannot reach the leave server. Start the backend on port 5000 and try again.' : error.message);
@@ -253,7 +256,7 @@ function App() {
       });
       const data = await readJsonResponse(response, 'Invalid verification code. The server response was not valid JSON.');
       if (!response.ok || !data.access_token) throw new Error(apiError(data, 'Invalid verification code.'));
-      saveSession(data);
+      await saveSession(data);
     } catch (error) {
       showMessage('error', error.message);
     } finally {
@@ -291,7 +294,6 @@ function App() {
       const data = await readJsonResponse(response, 'Registration failed. The server returned an unexpected response.');
       if (!response.ok) throw new Error(apiError(data, 'Registration failed.'));
       setRegistrationOtpSent(true);
-      setRegistrationResendCountdown(data.sms_sent ? 60 : 5);
       setRegistrationOtpEmail('');
       showMessage(data.sms_sent === false ? 'error' : 'success', data.message || 'Verification code request completed.');
     } catch (error) {
@@ -302,12 +304,12 @@ function App() {
   };
 
   const resendLoginOtp = async () => {
-    if (loginResendCountdown > 0 || busy) return;
+    if (busy) return;
     await submitLogin();
   };
 
   const resendRegistrationOtp = async () => {
-    if (registrationResendCountdown > 0 || busy) return;
+    if (busy) return;
     await submitRegistration();
   };
 
@@ -355,8 +357,14 @@ function App() {
       const data = await readJsonResponse(response, 'Unable to request a reset code. The server returned an unexpected response.');
       if (!response.ok) throw new Error(apiError(data, 'Unable to request a reset code.'));
       setResetOtpSent(true);
-      setResetResendCountdown(60);
-      showMessage(data.sms_sent === false ? 'error' : 'success', data.message || 'Verification code request completed.');
+      setResetOtp('');
+      const developmentCode = data.development_code
+        ? ` Development code: ${data.development_code}.`
+        : '';
+      showMessage(
+        'success',
+        `${data.message || 'Verification code request completed.'}${developmentCode}`,
+      );
     } catch (error) {
       showMessage('error', error instanceof TypeError ? 'Cannot reach the authentication server.' : error.message);
     } finally {
@@ -365,7 +373,7 @@ function App() {
   };
 
   const resendPasswordReset = async () => {
-    if (resetResendCountdown > 0 || busy) return;
+    if (busy) return;
     await requestPasswordReset();
   };
 
@@ -435,7 +443,6 @@ function App() {
       const data = await readJsonResponse(response, 'Unable to reset password. The server returned an unexpected response.');
       if (!response.ok) throw new Error(apiError(data, 'Unable to reset password.'));
       setResetOtpSent(false);
-      setResetResendCountdown(0);
       setAuthView('login');
       setLoginPassword('');
       showMessage('success', 'Password reset successfully. You can now sign in.');
@@ -521,18 +528,20 @@ function App() {
     ...(rolePreview ? { is_superuser: false, isSuperUser: false } : {}),
   } : null;
   const canAccessUserAccounts = Boolean(
-    currentUser?.is_superuser === true || normalizeRole(currentUser?.role) === 'super_admin'
+    currentUser?.is_superuser === true || normalizeRole(currentUser?.role) === 'system_admin'
   );
 
   if (currentUser) {
     return (
       <BrowserRouter>
         <>
-        <AuthenticatedRoutes currentUser={effectiveCurrentUser} canAccessUserAccounts={canAccessUserAccounts} onStartUserAccess={startAdminUserAccess} onStopUserAccess={stopAdminUserAccess} onUserUpdated={(user) => {
-          const normalizedUser = normalizeUser(user);
-          saveDashboardRole(normalizedUser.role);
-          setCurrentUser(normalizedUser);
-        }} handleLogout={handleLogout} rolePreview={rolePreview} canPreviewRole={canPreviewRole} onRolePreviewChange={applyRolePreview} onClearRolePreview={clearRolePreview} />
+        <Suspense fallback={<main className="page-state" role="status">Loading your workspace…</main>}>
+          <AuthenticatedRoutes currentUser={effectiveCurrentUser} canAccessUserAccounts={canAccessUserAccounts} onStartUserAccess={startAdminUserAccess} onStopUserAccess={stopAdminUserAccess} onUserUpdated={(user) => {
+            const normalizedUser = normalizeUser(user);
+            saveDashboardRole(normalizedUser.role);
+            setCurrentUser(normalizedUser);
+          }} handleLogout={handleLogout} rolePreview={rolePreview} canPreviewRole={canPreviewRole} onRolePreviewChange={applyRolePreview} onClearRolePreview={clearRolePreview} />
+        </Suspense>
         </>
       </BrowserRouter>
     );
@@ -551,18 +560,18 @@ function App() {
     <div className="activation-container auth-page">
       <div className={`auth-card ${isRegistration ? 'registration-auth-card' : 'login-card'}`}>
         <aside className="auth-visual-panel">
-          <p className="auth-visual-kicker">OPERATIONS, MADE SIMPLE</p>
-          <h2>More time for the work that matters.</h2>
-          <p>Streamline sales, support customers, track collections, manage accounts, and stay aligned with your team in one calm workspace.</p>
+          <div className="auth-brand-lockup"><img src="/Okoa-Float-Logo.png" alt="Okoa Float" /></div>
+          <p className="auth-visual-kicker">OKOA FLOAT WORKSPACE</p>
+          <h2>Work smarter with Okoa Float.</h2>
+          <p>Manage leave, sales, customer support, collections, and field operations from one secure workspace.</p>
           <div className="auth-visual-rule" />
           <span>Secure employee access</span>
         </aside>
         <section className="auth-form-panel">
-          <div className="auth-panel-logo"><img className="auth-logo" src="/Okoafloat.png" alt="Okoa Float" /></div>
           <div className="auth-form-heading">
             <span className="auth-eyebrow">EMPLOYEE PORTAL</span>
-            <h1>{isRegistration ? 'Create your account' : isReset ? 'Reset your password' : isPhoneRecovery ? 'Recover your phone number' : isOtp ? 'Verify your identity' : 'Welcome back'}</h1>
-            <p>{isRegistration ? 'Register to manage your leave.' : isReset ? 'Enter your phone number to receive a reset code.' : isPhoneRecovery ? 'Enter your official email to recover your account.' : 'Sign in to manage your leave.'}</p>
+            <h1>{isRegistration ? 'Create your account' : isReset ? 'Reset your password' : isPhoneRecovery ? 'Recover your phone number' : isOtp ? 'Verify your identity' : 'Employee Portal'}</h1>
+            <p>{isRegistration ? 'Register to manage your leave.' : isReset ? 'Enter your phone number to receive a reset code.' : isPhoneRecovery ? 'Enter your official email to recover your account.' : isOtp ? 'Secure verification required.' : 'Welcome back'}</p>
           </div>
 
           {message && <div className={`login-${message.type === 'error' ? 'error' : 'success'}`} role="alert">{message.text}</div>}
@@ -572,10 +581,10 @@ function App() {
               <>
                 <div className="auth-otp-notice" role="status">
                   <span className="auth-otp-notice-icon" aria-hidden="true"><Key size={19} /></span>
-                  <div><p>If the code doesn't arrive, confirm your phone number and resend after the countdown.</p></div>
+                  <div><p>If the code doesn't arrive, confirm your phone number and resend it.</p></div>
                 </div>
                 <EmailField value={registrationOtpEmail} onChange={setRegistrationOtpEmail} label="Confirm official email" />
-                <OtpForm value={registrationOtp} onChange={setRegistrationOtp} onSubmit={verifyRegistration} onResend={resendRegistrationOtp} resendCountdown={registrationResendCountdown} busy={busy} label="Enter 6-digit verification code" />
+                <OtpForm value={registrationOtp} onChange={setRegistrationOtp} onSubmit={verifyRegistration} onResend={resendRegistrationOtp} busy={busy} label="Enter 6-digit verification code" />
               </>
             ) : <RegistrationForm values={registration} setValues={setRegistration} onSubmit={submitRegistration} busy={busy} />
           ) : isReset ? (
@@ -584,10 +593,10 @@ function App() {
                 <div className="auth-otp-notice" role="status">
                   <span className="auth-otp-notice-icon" aria-hidden="true"><Key size={19} /></span>
                   <div>
-                    <p>Didn't receive the code? Check your messages or wait 60 seconds to request a new one.</p>
+                    <p>Check your SMS or registered email. You can request a new code anytime.</p>
                   </div>
                 </div>
-                <OtpForm value={resetOtp} onChange={setResetOtp} onResend={resendPasswordReset} resendCountdown={resetResendCountdown} busy={busy} label="Enter reset code" />
+                <OtpForm value={resetOtp} onChange={setResetOtp} onResend={resendPasswordReset} busy={busy} label="Enter reset code" />
                 <PasswordField value={resetPassword} onChange={setResetPassword} visible={showResetPassword} setVisible={setShowResetPassword} label="New password" />
                 <div className="activation-actions"><button onClick={resetPasswordRequest} disabled={busy} className="btn-activate">{busy ? 'Resetting...' : 'Reset password'}</button></div>
               </>
@@ -605,10 +614,10 @@ function App() {
               <div className="auth-otp-notice" role="status">
                 <span className="auth-otp-notice-icon" aria-hidden="true"><Key size={19} /></span>
                 <div>
-                  <p>Didn't receive the code? Check your messages or wait 60 seconds to request a new one.</p>
+                  <p>Didn't receive the code? Check your messages or request a new one.</p>
                 </div>
               </div>
-              <OtpForm value={loginOtp} onChange={setLoginOtp} onSubmit={verifyLogin} onResend={resendLoginOtp} resendCountdown={loginResendCountdown} busy={busy} label="Enter 6-digit verification code" />
+              <OtpForm value={loginOtp} onChange={setLoginOtp} onSubmit={verifyLogin} onResend={resendLoginOtp} busy={busy} label="Enter 6-digit verification code" />
             </>
           ) : (
             <>
@@ -619,7 +628,7 @@ function App() {
             </>
           )}
 
-          {(isOtp || isRegistration || isReset || isPhoneRecovery) && <div className="auth-links"><button className="btn-resend-link" onClick={() => { clearMessage(); setAuthView('login'); setLoginOtpSent(false); setRegistrationOtpSent(false); setResetOtpSent(false); setLoginOtp(''); setResetOtp(''); setResetResendCountdown(0); }}>Back to sign in</button></div>}
+          {(isOtp || isRegistration || isReset || isPhoneRecovery) && <div className="auth-links"><button className="btn-resend-link" onClick={() => { clearMessage(); setAuthView('login'); setLoginOtpSent(false); setRegistrationOtpSent(false); setResetOtpSent(false); setLoginOtp(''); setResetOtp(''); }}>Back to sign in</button></div>}
         </section>
       </div>
     </div>
@@ -652,11 +661,11 @@ const PasswordField = ({ value, onChange, visible, setVisible, label }) => (
   </div>
 );
 
-const OtpForm = ({ value, onChange, onSubmit, onResend, resendCountdown, busy, label }) => (
+const OtpForm = ({ value, onChange, onSubmit, onResend, busy, label }) => (
   <>
     <div className="activation-input-group"><label>{label}</label><input type="text" inputMode="numeric" maxLength={6} value={value} onChange={(event) => onChange(event.target.value.replace(/\D/g, ''))} placeholder="_ _ _ _ _ _" className="activation-input otp-input" autoFocus /></div>
     <div className="activation-actions"><button onClick={onSubmit} disabled={busy} className="btn-activate">{busy ? 'Verifying...' : 'Verify code'}</button></div>
-    {onResend && <div className="auth-links otp-resend"><button type="button" className="btn-resend-link" onClick={onResend} disabled={busy || resendCountdown > 0}>{resendCountdown > 0 ? `Resend code in ${resendCountdown}s` : 'Resend code'}</button></div>}
+    {onResend && <div className="auth-links otp-resend"><button type="button" className="btn-resend-link" onClick={onResend} disabled={busy}>Resend code</button></div>}
   </>
 );
 

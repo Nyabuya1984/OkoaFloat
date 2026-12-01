@@ -8,10 +8,14 @@ import {
 } from './CustomerCarePages';
 import LeaveDashboard from './LeaveDashboard';
 import { EscalationDetailPage, ConcernCategoryDetailPage, OkoaOperationsPage } from './OkoaOperationsPages';
-import { LeaveBalancesAdminPage, LeavePolicyPage, LeaveHistoryAdminPage } from './LeaveAdministrationPages';
 import AppShell from './AppShell';
+import LiveLocationContext from './LiveLocationContext';
 import ProtectedRoute from './ProtectedRoute';
 import SalesLeadWorkspace from './sales/SalesLeadWorkspace';
+import MFloatModule from './MFloatModule';
+import SalesDocumentFollowUpPage from './SalesDocumentFollowUpPage';
+import CombinedLiveTrackingDashboard from '../modules/sales-live-tracking/CombinedLiveTrackingDashboard';
+import InternalMemoPage from './InternalMemoPage';
 import {
   dashboardRouteItems,
   effectiveOrganizationalRoles,
@@ -28,13 +32,13 @@ import { apiUrl, readJsonResponse } from '../services/apiConfig';
 import { organizationApi } from '../services/organizationApi';
 import {
   ActiveAssignmentGuard,
+  AgentLocationTracker,
   ClientRegistrationPage,
   DepartmentTransferPage,
   HistoricalReportsPage,
-  LiveLocationDashboard,
 } from './OrganizationPages';
 
-const ShellRoute = ({ currentUser, onLogout, children, rolePreview, canPreviewRole, onRolePreviewChange, onClearRolePreview, onStartUserAccess, onStopUserAccess, canAccessUserAccounts }) => {
+export const ShellRoute = ({ currentUser, onLogout, children, rolePreview, canPreviewRole, onRolePreviewChange, onClearRolePreview, onStartUserAccess, onStopUserAccess, canAccessUserAccounts }) => {
   const [dashboardFeatures, setDashboardFeatures] = useState(() => ({
     sales_reports: isGeneralManagerUser(currentUser),
     debt_collection: isGeneralManagerUser(currentUser),
@@ -45,7 +49,12 @@ const ShellRoute = ({ currentUser, onLogout, children, rolePreview, canPreviewRo
   const [assignmentError, setAssignmentError] = useState('');
   const [departmentPages, setDepartmentPages] = useState(null);
   const [departmentPagesError, setDepartmentPagesError] = useState('');
+  const [liveLocationEnabled, setLiveLocationEnabled] = useState(true);
   const isGeneralManager = isGeneralManagerUser(currentUser);
+
+  useEffect(() => {
+    setLiveLocationEnabled(true);
+  }, [currentUser?.id]);
 
   useEffect(() => {
     let active = true;
@@ -126,34 +135,56 @@ const ShellRoute = ({ currentUser, onLogout, children, rolePreview, canPreviewRo
   }, [currentUser]);
 
   const resolvedAssignment = resolveActiveAssignment(currentUser, activeAssignment);
+  const departmentName = String(
+    resolvedAssignment?.department_name
+    || resolvedAssignment?.department
+    || currentUser?.department_name
+    || currentUser?.department
+    || '',
+  ).toLowerCase();
+  const isSalesFieldAgent = resolvedAssignment?.organizational_role === 'field_agent'
+    && (departmentName.includes('sales') || departmentName.includes('marketing'));
   const assignmentWithDepartmentPages = resolvedAssignment
     ? { ...resolvedAssignment, department_pages: departmentPages ?? resolvedAssignment.department_pages }
     : resolvedAssignment;
 
   return (
-    <AppShell
-      currentUser={{ ...currentUser, department_pages: departmentPages, active_assignment: assignmentWithDepartmentPages }}
-      onLogout={onLogout}
-      dashboardFeatures={dashboardFeatures}
-      featureError={featureError || assignmentError || departmentPagesError}
-      rolePreview={rolePreview}
-      canPreviewRole={canPreviewRole}
-      onRolePreviewChange={onRolePreviewChange}
-      onClearRolePreview={onClearRolePreview}
-      canAccessUserAccounts={canAccessUserAccounts}
-      onStartUserAccess={onStartUserAccess}
-      onStopUserAccess={onStopUserAccess}
-    >
-      {children || <Outlet context={{ dashboardFeatures, setDashboardFeatures, activeAssignment: assignmentWithDepartmentPages }} />}
-    </AppShell>
+    <LiveLocationContext.Provider value={liveLocationEnabled}>
+      <AppShell
+        currentUser={{ ...currentUser, department_pages: departmentPages, active_assignment: assignmentWithDepartmentPages }}
+        onLogout={onLogout}
+        dashboardFeatures={dashboardFeatures}
+        featureError={featureError || assignmentError || departmentPagesError}
+        rolePreview={rolePreview}
+        canPreviewRole={canPreviewRole}
+        onRolePreviewChange={onRolePreviewChange}
+        onClearRolePreview={onClearRolePreview}
+        canAccessUserAccounts={canAccessUserAccounts}
+        onStartUserAccess={onStartUserAccess}
+        onStopUserAccess={onStopUserAccess}
+        isFieldAgent={isSalesFieldAgent}
+        liveLocationEnabled={liveLocationEnabled}
+        onToggleLiveLocation={() => setLiveLocationEnabled((enabled) => !enabled)}
+      >
+        <>
+          <AgentLocationTracker
+            isFieldAgent={isSalesFieldAgent}
+            enabled={liveLocationEnabled}
+            userId={currentUser?.id}
+          />
+          {children || <Outlet context={{ dashboardFeatures, setDashboardFeatures, activeAssignment: assignmentWithDepartmentPages }} />}
+        </>
+      </AppShell>
+    </LiveLocationContext.Provider>
   );
 };
 
 export const RolePageRoute = ({ currentUser, onUserUpdated, handleLogout, page, roles, organizationalRoles = [] }) => {
   const { dashboardFeatures = {}, activeAssignment } = useOutletContext() || {};
-  const assignment = resolveActiveAssignment(currentUser, activeAssignment);
+  const assignment = resolveActiveAssignment(currentUser, activeAssignment) || {};
   const role = normalizeRole(currentUser?.role);
   const elevated = isSuperAdminUser(role, currentUser?.is_superuser === true);
+  const mfloatRoles = currentUser?.mfloat_roles || [];
   const isGeneralManager = isGeneralManagerUser(currentUser, assignment);
   const departmentPages = Array.isArray(assignment?.department_pages)
     ? assignment.department_pages
@@ -161,23 +192,29 @@ export const RolePageRoute = ({ currentUser, onUserUpdated, handleLogout, page, 
       ? currentUser.department_pages
       : [];
   const hasDepartmentPageAccess = departmentPages.includes(page)
-    || (page === 'client-registration' && departmentPages.includes('sales-reports'));
+    || (page === 'sales-document-followup' && departmentPages.includes('sales-reports'))
+    || (['client-registration', 'telesales'].includes(page) && departmentPages.includes('sales-reports'));
   const effectiveRoles = effectiveOrganizationalRoles(assignment);
-  const requiredFeature = page === 'sales-reports'
+  const isTrackingPage = ['organization-live', 'sales-live-tracking'].includes(page);
+  const hasTrackingRole = elevated || isGeneralManager || effectiveRoles.some((position) => (
+    ['team_leader', 'department_manager', 'general_manager'].includes(position)
+  ));
+  const requiredFeature = ['sales-reports', 'client-registration', 'telesales', 'sales-document-followup'].includes(page)
     ? 'sales_reports'
-    : page === 'client-registration'
-      ? 'sales_reports'
     : page === 'debt-collection'
       ? 'debt_collection'
       : page.startsWith('customer-care-') || page.startsWith('okia-')
         ? 'customer_care'
         : null;
-  const hasAccess = roles.includes(role)
+  const hasAccess = (
+    roles.includes(role)
     || organizationalRoles.some((position) => effectiveRoles.includes(position))
     || (isGeneralManager && GENERAL_MANAGER_PAGES.has(page))
     || hasDepartmentPageAccess
-    || (elevated && roles.some((allowedRole) => [ROLES.SYSTEM_ADMIN, ROLES.SUPER_ADMIN, ROLES.HR].includes(allowedRole)))
-    || (page === 'dashboard' && roles.includes(ROLES.EMPLOYEE) && roles.includes(ROLES.SUPER_ADMIN));
+    || (elevated && roles.some((allowedRole) => [ROLES.SYSTEM_ADMIN, ROLES.SUPER_ADMIN].includes(allowedRole)))
+    || (page === 'dashboard' && roles.includes(ROLES.EMPLOYEE) && roles.includes(ROLES.SUPER_ADMIN))
+  ) && (!isTrackingPage || hasTrackingRole);
+  const hasMFloatAccess = page === 'mfloat' && (elevated || mfloatRoles.length > 0);
 
   if (
     requiredFeature
@@ -186,6 +223,19 @@ export const RolePageRoute = ({ currentUser, onUserUpdated, handleLogout, page, 
   ) {
     return <Navigate to="/dashboard" replace />;
   }
+  if (page === 'organization-history') return <HistoricalReportsPage />;
+
+  if (page === 'dashboard' && isGeneralManager) return <GeneralManagerDashboard />;
+  if (!hasAccess && !hasMFloatAccess) {
+    const home = elevated
+      ? '/dashboard/admin'
+      : isGeneralManager
+        ? '/okia/dashboard'
+        : [ROLES.EMPLOYEE, ROLES.MANAGER].includes(role)
+            ? '/dashboard/employee-home'
+            : '/dashboard';
+    return <Navigate to={home} replace />;
+  }
   if (page === 'client-registration') {
     return (
       <ActiveAssignmentGuard roles={['sales']}>
@@ -193,44 +243,38 @@ export const RolePageRoute = ({ currentUser, onUserUpdated, handleLogout, page, 
       </ActiveAssignmentGuard>
     );
   }
-  if (page === 'organization-history') return <HistoricalReportsPage />;
-
-  if (page === 'dashboard' && isGeneralManager) return <GeneralManagerDashboard />;
-  if (!hasAccess) {
-    const home = elevated
-      ? '/dashboard/admin'
-      : isGeneralManager
-        ? '/okia/dashboard'
-        : role === ROLES.HR
-          ? '/dashboard/hr'
-          : [ROLES.EMPLOYEE, ROLES.MANAGER].includes(role)
-            ? '/dashboard/employee-home'
-            : '/dashboard';
-    return <Navigate to={home} replace />;
+  if (page === 'telesales') {
+    const canManage = elevated || isGeneralManager || effectiveRoles.some((position) => (
+      ['team_leader', 'department_manager'].includes(position)
+    ));
+    return (
+      <main className="leave-main dashboard-page">
+        <header className="leave-header">
+          <div>
+            <p className="leave-kicker">SALES &amp; MARKETING</p>
+            <h1>Telesales</h1>
+            <p className="leave-muted">Manage your calling queue and follow up with assigned clients.</p>
+          </div>
+        </header>
+        <SalesLeadWorkspace canManage={canManage} />
+      </main>
+    );
   }
   if (page === 'department-transfers') return <DepartmentTransferPage currentUser={currentUser} />;
-  if (page === 'organization-live') return <LiveLocationDashboard />;
-  if (page === 'leave-policies') return <LeavePolicyPage />;
-  if (page === 'leave-balances') return <LeaveBalancesAdminPage />;
-  if (page === 'leave-management-history') return <LeaveHistoryAdminPage />;
+  if (page === 'organization-live' || page === 'sales-live-tracking') return <CombinedLiveTrackingDashboard />;
+  if (page === 'sales-document-followup') return <SalesDocumentFollowUpPage />;
+  if (page === 'internal-memos') return <InternalMemoPage />;
   if (page === 'customer-care-customer-profile') return <CustomerProfilePage />;
   if (page === 'customer-care-log-detail') return <CallLogDetailPage />;
   if (page === 'customer-care-settings') return <CustomerCareSettingsPage />;
+  if (page === 'mfloat') return <MFloatModule currentUser={currentUser} />;
   if (page.startsWith('okia-')) return <OkoaOperationsPage page={page} />;
   if (page.startsWith('customer-care-')) return <CustomerCarePage page={page} currentUser={currentUser} />;
   return <LeaveDashboard page={page} currentUser={{ ...currentUser, active_assignment: assignment }} onUserUpdated={onUserUpdated} handleLogout={handleLogout} />;
 };
 
 export function GeneralManagerDashboard() {
-  return <>
-    <OkoaOperationsPage page="okia-overview" />
-    <section className="role-dashboard-panel" aria-label="Telesales lead operations">
-      <div className="leave-section-heading">
-        <div><p className="leave-kicker">TELESALES</p><h2>Organization lead assignment and call follow-up</h2></div>
-      </div>
-      <SalesLeadWorkspace canManage />
-    </section>
-  </>;
+  return <OkoaOperationsPage page="okia-overview" />;
 }
 
 const pageRouteComponents = new Map(dashboardRouteItems.map(({ path, page, roles, organizationalRoles }) => {
@@ -264,7 +308,7 @@ const AuthenticatedRoutes = ({ currentUser, onUserUpdated, handleLogout, rolePre
             <RolePageRoute
               currentUser={currentUser}
               page="customer-care-customer-profile"
-              roles={[ROLES.EMPLOYEE, ROLES.MANAGER, ROLES.HR, ROLES.SYSTEM_ADMIN, ROLES.SUPER_ADMIN]}
+              roles={[ROLES.EMPLOYEE, ROLES.MANAGER, ROLES.SYSTEM_ADMIN, ROLES.SUPER_ADMIN]}
             />
           )}
         />
@@ -274,7 +318,7 @@ const AuthenticatedRoutes = ({ currentUser, onUserUpdated, handleLogout, rolePre
             <RolePageRoute
               currentUser={currentUser}
               page="customer-care-log-detail"
-              roles={[ROLES.EMPLOYEE, ROLES.MANAGER, ROLES.HR, ROLES.SYSTEM_ADMIN, ROLES.SUPER_ADMIN]}
+              roles={[ROLES.EMPLOYEE, ROLES.MANAGER, ROLES.SYSTEM_ADMIN, ROLES.SUPER_ADMIN]}
             />
           )}
         />
@@ -290,7 +334,6 @@ const AuthenticatedRoutes = ({ currentUser, onUserUpdated, handleLogout, rolePre
             />
           )}
         />
-        <Route path="/hr" element={<Navigate to="/dashboard" replace />} />
         <Route path="/manager" element={<Navigate to="/dashboard" replace />} />
         <Route path="*" element={<Navigate to="/dashboard" replace />} />
       </Route>

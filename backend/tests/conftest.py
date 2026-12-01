@@ -83,12 +83,17 @@ def _setup_test_database():
 
 def _reset_database():
     db.session.remove()
+    db.session.expire_all()
+    db.session.rollback()
     db.engine.dispose()
     with db.engine.begin() as connection:
         connection.exec_driver_sql("SET FOREIGN_KEY_CHECKS = 0")
         try:
             for table_name in connection.dialect.get_table_names(connection):
                 connection.exec_driver_sql(f"DELETE FROM `{table_name}`")
+                connection.exec_driver_sql(
+                    f"ALTER TABLE `{table_name}` AUTO_INCREMENT = 1"
+                )
         finally:
             connection.exec_driver_sql("SET FOREIGN_KEY_CHECKS = 1")
 
@@ -101,13 +106,13 @@ def _seed_database():
     ).order_by(User.id.asc()).first()
     if admin is None:
         admin = User(
-            employee_id="HR-0001",
+            employee_id="ADMIN-0001",
             full_name="System Administrator",
             email=ADMIN_EMAIL,
             personal_email="admin.personal@example.com",
             phone_number=ADMIN_PHONE,
             role="SUPER_ADMIN",
-            department="HR",
+            department="Administration",
             hire_date=date(2020, 1, 1),
             is_active=True,
             is_superuser=True,
@@ -116,13 +121,13 @@ def _seed_database():
         )
         db.session.add(admin)
     else:
-        admin.employee_id = admin.employee_id or "HR-0001"
+        admin.employee_id = admin.employee_id or "ADMIN-0001"
         admin.full_name = "System Administrator"
         admin.email = ADMIN_EMAIL
         admin.personal_email = admin.personal_email or "admin.personal@example.com"
         admin.phone_number = ADMIN_PHONE
         admin.role = "SUPER_ADMIN"
-        admin.department = "HR"
+        admin.department = "Administration"
         admin.hire_date = admin.hire_date or date(2020, 1, 1)
         admin.is_active = True
         admin.is_superuser = True
@@ -228,6 +233,7 @@ def app():
 def reset_test_data(app):
     with app.app_context():
         db.session.rollback()
+        db.session.remove()
         _reset_database()
         db.create_all()
         _seed_database()

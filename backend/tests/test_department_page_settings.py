@@ -14,23 +14,23 @@ def test_super_admin_can_read_defaults_and_configure_department_pages(
     department_data = next(
         row for row in defaults.get_json()["data"] if row["id"] == department.id
     )
-    assert department_data["pages"] == ["hr-module", "hr-verification"]
+    assert department_data["pages"] == ["", ""]
 
     updated = client.put(
         f"/api/admin/departments/{department.id}/pages",
         headers=headers,
-        json={"pages": ["hr-module", "sales-reports"]},
+        json={"pages": ["", "sales-reports"]},
     )
     assert updated.status_code == 200
-    assert updated.get_json()["data"]["pages"] == ["hr-module", "sales-reports"]
+    assert updated.get_json()["data"]["pages"] == ["", "sales-reports"]
 
     persisted = session.get(DepartmentPageConfiguration, department.id)
-    assert persisted.pages == ["hr-module", "sales-reports"]
+    assert persisted.pages == ["", "sales-reports"]
     reread = client.get("/api/admin/department-pages", headers=headers)
     department_data = next(
         row for row in reread.get_json()["data"] if row["id"] == department.id
     )
-    assert department_data["pages"] == ["hr-module", "sales-reports"]
+    assert department_data["pages"] == ["", "sales-reports"]
 
 
 def test_department_page_configuration_is_super_admin_only(
@@ -62,6 +62,50 @@ def test_department_page_configuration_rejects_unsupported_page_ids(
         json={"pages": ["not-a-department-page"]},
     )
     assert response.status_code == 422
+
+
+def test_mfloat_department_defaults_to_configurable_crm_page(
+    client, admin_token, session
+):
+    department = Department(name="M-Float")
+    session.add(department)
+    session.commit()
+    headers = {"Authorization": f"Bearer {admin_token}"}
+
+    defaults = client.get("/api/admin/department-pages", headers=headers)
+    department_data = next(
+        row for row in defaults.get_json()["data"] if row["id"] == department.id
+    )
+    assert department_data["pages"] == ["mfloat"]
+
+    updated = client.put(
+        f"/api/admin/departments/{department.id}/pages",
+        headers=headers,
+        json={"pages": ["mfloat"]},
+    )
+    assert updated.status_code == 200
+    assert updated.get_json()["data"]["pages"] == ["mfloat"]
+
+
+def test_sales_department_defaults_include_separate_client_reports_and_telesales_pages(
+    client, admin_token, session
+):
+    department = Department(name="Sales & Marketing")
+    session.add(department)
+    session.commit()
+
+    response = client.get(
+        "/api/admin/department-pages",
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+    department_data = next(
+        row for row in response.get_json()["data"] if row["id"] == department.id
+    )
+    assert department_data["pages"][:3] == [
+        "client-registration",
+        "sales-reports",
+        "telesales",
+    ]
 
 
 def test_empty_department_page_selection_uses_known_department_defaults(

@@ -3,6 +3,7 @@ from datetime import date
 from app.services.registration_analytics import (
     calculate_employee_performance,
     calculate_registration_analytics,
+    registration_started,
     registration_status,
 )
 
@@ -35,6 +36,30 @@ def _report(**overrides):
 def test_unknown_document_values_are_not_treated_as_submitted():
     incomplete = _report(documents={"certificate_of_incorporation": "unknown"})
     assert registration_status(incomplete) == "incomplete"
+
+
+def test_legacy_registration_details_are_read_from_report_data():
+    legacy = _report(
+        outcome="interested",
+        registration_date=None,
+        documents={},
+        witness_name="",
+        witness_id_number="",
+        witness_phone="",
+        report_data={
+            "registration_date": "2026-04-04",
+            "documents": {
+                "certificate_of_incorporation": True,
+                "company_kra_pin": True,
+            },
+            "witness_name": "Witness",
+            "witness_id_number": "ID-1",
+            "witness_phone": "0700000000",
+        },
+    )
+
+    assert registration_started(legacy)
+    assert registration_status(legacy) == "incomplete"
 
 
 def test_registration_analytics_uses_eligible_visits_and_aggregate_rates():
@@ -100,6 +125,7 @@ def test_employee_performance_uses_completion_dates_and_includes_zero_completion
     completed_sub_agent = _report(
         id=2,
         employee_id=4,
+        date_visited="2026-03-31",
         customer_type="sub_agent",
         completion_date="2026-04-10",
         documents={
@@ -112,10 +138,20 @@ def test_employee_performance_uses_completion_dates_and_includes_zero_completion
         },
     )
     outside_range = _report(id=3, employee_id=4, completion_date="2026-04-11")
+    incomplete_sub_agent = _report(
+        id=4,
+        employee_id=5,
+        customer_type="sub_agent",
+        documents={},
+        witness_name="",
+        witness_id_number="",
+        witness_phone="",
+        completion_date=None,
+    )
 
     result = calculate_employee_performance(
         employees,
-        [completed_agent, completed_sub_agent, outside_range],
+        [completed_agent, completed_sub_agent, outside_range, incomplete_sub_agent],
         date(2026, 4, 1),
         date(2026, 4, 10),
     )
@@ -127,4 +163,6 @@ def test_employee_performance_uses_completion_dates_and_includes_zero_completion
     assert result["rows"][0]["employee_name"] == "Alex"
     assert result["rows"][0]["performance"] == "above_average"
     assert result["rows"][1]["complete"] == 0
+    assert result["rows"][1]["incomplete"] == 1
+    assert result["rows"][1]["sub_agent_incomplete"] == 1
     assert result["rows"][1]["performance"] == "needs_support"

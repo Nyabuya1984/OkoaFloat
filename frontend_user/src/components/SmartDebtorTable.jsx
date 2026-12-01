@@ -1,5 +1,6 @@
 import React from 'react';
 import { Check } from 'lucide-react';
+import DebtReminderComposer from './DebtReminderComposer';
 
 const outcomeLabels = {
   phone_off: 'Phone off / unreachable',
@@ -49,8 +50,10 @@ const localDateKey = (value) => {
   return `${date.getFullYear()}-${month}-${day}`;
 };
 
-export default function SmartDebtorTable({ records, search, onSearch, onLogCall, onRefresh, refreshing = false, teamMode = false }) {
+export default function SmartDebtorTable({ records, search, onSearch, onLogCall, onRefresh, refreshing = false, teamMode = false, canSendReminders = false }) {
   const [historyLoanId, setHistoryLoanId] = React.useState(null);
+  const [selectedLoanIds, setSelectedLoanIds] = React.useState([]);
+  const [reminderLoanIds, setReminderLoanIds] = React.useState(null);
   const [outcomeFilter, setOutcomeFilter] = React.useState('');
   const [receivedDate, setReceivedDate] = React.useState('');
   const [contactedFrom, setContactedFrom] = React.useState('');
@@ -58,7 +61,7 @@ export default function SmartDebtorTable({ records, search, onSearch, onLogCall,
   const [sortOrder, setSortOrder] = React.useState('balance_desc');
   const filteredRecords = records
     .filter((record) => {
-      const matchesSearch = `${record.agent_name} ${record.business_name} ${record.agent_number} ${record.business_location}`
+      const matchesSearch = `${record.agent_name} ${record.agent_number} ${record.primary_phone} ${record.business_name} ${record.business_location}`
         .toLowerCase()
         .includes(search.trim().toLowerCase());
       const matchesOutcome = !outcomeFilter
@@ -81,6 +84,9 @@ export default function SmartDebtorTable({ records, search, onSearch, onLogCall,
       if (sortOrder === 'received_oldest') return (first.assigned_at || '').localeCompare(second.assigned_at || '');
       return Number(second.loan_balance) - Number(first.loan_balance);
     });
+  const eligibleRecords = filteredRecords.filter(
+    (record) => Number(record.outstanding_amount ?? record.loan_balance) > 0,
+  );
 
   return (
     <section className="collector-panel collector-table-panel">
@@ -126,10 +132,22 @@ export default function SmartDebtorTable({ records, search, onSearch, onLogCall,
           <input type="date" value={contactedTo} min={contactedFrom || undefined} onChange={(event) => setContactedTo(event.target.value)} />
         </label>
       </div>
+      {canSendReminders && selectedLoanIds.length > 0 && (
+        <div className="debt-assignment-bar debt-reminder-selection-bar" aria-label="Selected account actions">
+          <strong aria-live="polite">{selectedLoanIds.length} selected</strong>
+          <button
+            type="button"
+            className="leave-primary-button"
+            onClick={() => setReminderLoanIds(selectedLoanIds)}
+          >Review &amp; Send SMS ({selectedLoanIds.length})</button>
+          <button type="button" className="leave-text-button" onClick={() => setSelectedLoanIds([])}>Clear selection</button>
+        </div>
+      )}
       <div className="collector-table-scroll">
         <table className="collector-table">
           <thead>
             <tr>
+              {canSendReminders && <th className="debt-selection-cell"><label className="debt-checkbox-target" title="Select all eligible accounts"><input aria-label="Select all eligible accounts" type="checkbox" checked={eligibleRecords.length > 0 && eligibleRecords.every((record) => selectedLoanIds.includes(record.id))} onChange={(event) => setSelectedLoanIds((current) => event.target.checked ? Array.from(new Set([...current, ...eligibleRecords.map((record) => record.id)])) : current.filter((id) => !eligibleRecords.some((record) => record.id === id)))} /></label></th>}
               <th>Client / business</th>
               <th>List received</th>
               <th>Balance</th>
@@ -141,19 +159,20 @@ export default function SmartDebtorTable({ records, search, onSearch, onLogCall,
           </thead>
           <tbody>
             {filteredRecords.length === 0 ? (
-              <tr><td colSpan="7" className="collector-empty-cell">{records.length ? 'No accounts match the selected filters.' : 'No accounts are currently assigned to you.'}</td></tr>
+              <tr><td colSpan={canSendReminders ? 8 : 7} className="collector-empty-cell">{records.length ? 'No accounts match the selected filters.' : 'No accounts are currently assigned to you.'}</td></tr>
             ) : filteredRecords.map((record) => {
               const interaction = record.last_interaction;
               return (
                 <React.Fragment key={record.id}>
                 <tr className={interaction ? 'collector-row-contacted' : 'collector-row-pending'}>
+                  {canSendReminders && <td className="debt-selection-cell"><label className="debt-checkbox-target" title={`Select ${record.agent_name}`}><input aria-label={`Select ${record.agent_name}`} type="checkbox" checked={selectedLoanIds.includes(record.id)} disabled={Number(record.outstanding_amount ?? record.loan_balance) <= 0} onChange={(event) => setSelectedLoanIds((current) => event.target.checked ? [...current, record.id] : current.filter((id) => id !== record.id))} /></label></td>}
                   <td>
                     <div className="collector-client-name">
                       {interaction && <Check size={14} aria-label="Contacted" />}
                       <strong>{record.agent_name}</strong>
                     </div>
                     <small>{record.business_name} · {record.business_location || 'Location not set'}</small>
-                    <a href={`tel:${record.agent_number}`}>{record.agent_number}</a>
+                    <a href={`tel:${record.primary_phone || record.agent_number}`}>{record.primary_phone || record.agent_number}</a>
                   </td>
                   <td>{record.assigned_at ? <><strong>{new Date(record.assigned_at).toLocaleDateString()}</strong><small>{new Date(record.assigned_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</small></> : '—'}</td>
                   <td className="collector-balance">{money(record.loan_balance)}</td>
@@ -167,6 +186,7 @@ export default function SmartDebtorTable({ records, search, onSearch, onLogCall,
                   </td>
                   <td>{interaction?.created_at ? new Date(interaction.created_at).toLocaleString() : '—'}</td>
                   <td className="collector-row-actions">
+                    {canSendReminders && Number(record.outstanding_amount ?? record.loan_balance) > 0 && <button type="button" className="collector-history-button debt-send-reminder-button" onClick={() => setReminderLoanIds([record.id])}>Send reminder</button>}
                     <button type="button" className="collector-log-button" onClick={() => onLogCall(record)} disabled={record.is_assigned_to_me === false}>Log Call</button>
                     <button type="button" className="collector-history-button" aria-expanded={historyLoanId === record.id} onClick={() => setHistoryLoanId((current) => current === record.id ? null : record.id)}>
                       {historyLoanId === record.id ? 'Hide History' : 'History / details'}
@@ -175,11 +195,11 @@ export default function SmartDebtorTable({ records, search, onSearch, onLogCall,
                 </tr>
                 {historyLoanId === record.id && (
                   <tr className="collector-history-row">
-                    <td colSpan="7">
+                    <td colSpan={canSendReminders ? 8 : 7}>
                       <section className="collector-client-history" aria-label={`Loan and interaction history for ${record.agent_name}`}>
                         <div className="collector-history-identity">
                           <strong>{record.agent_name}</strong>
-                          <span>{record.agent_number} · {record.business_name} · {record.business_location || 'Location not set'}</span>
+                          <span>{record.agent_number || record.agent_no} · {record.business_name} · {record.business_location || 'Location not set'}</span>
                           <span>Agent ID: {record.agent_no || '—'} · Store: {record.store_number || '—'}</span>
                         </div>
                         <div className="collector-history-loan-details">
@@ -218,6 +238,18 @@ export default function SmartDebtorTable({ records, search, onSearch, onLogCall,
         </table>
       </div>
       <div className="collector-table-footer">{filteredRecords.length} of {records.length} accounts · balance: highest to lowest unless changed · assigned date is the list received date</div>
+      {reminderLoanIds && (
+        <DebtReminderComposer
+          loanIds={reminderLoanIds}
+          loans={records}
+          onClose={() => setReminderLoanIds(null)}
+          onSent={() => {
+            setSelectedLoanIds([]);
+            setReminderLoanIds(null);
+            onRefresh?.();
+          }}
+        />
+      )}
     </section>
   );
 }

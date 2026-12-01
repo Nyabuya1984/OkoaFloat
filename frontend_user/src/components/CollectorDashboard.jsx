@@ -5,6 +5,7 @@ import CompactKpiCard from './CompactKpiCard';
 import CollectorAnalyticsPanel from './CollectorAnalyticsPanel';
 import CollectorInteractionTable from './CollectorInteractionTable';
 import LogInteractionModal from './LogInteractionModal';
+import DebtReminderComposer from './DebtReminderComposer';
 import SmartDebtorTable from './SmartDebtorTable';
 
 const emptyAnalytics = {
@@ -21,11 +22,13 @@ const money = (value) => new Intl.NumberFormat('en-KE', {
   maximumFractionDigits: 0,
 }).format(Number(value) || 0);
 
-export default function CollectorDashboard({ compact = false, teamMode = false }) {
+export default function CollectorDashboard({ compact = false, teamMode = false, canSendReminders = false }) {
   const [records, setRecords] = useState([]);
   const [analytics, setAnalytics] = useState(emptyAnalytics);
+  const [performance, setPerformance] = useState(null);
   const [followUps, setFollowUps] = useState([]);
   const [selectedLoan, setSelectedLoan] = useState(null);
+  const [reminderLoanIds, setReminderLoanIds] = useState(null);
   const [search, setSearch] = useState('');
   const [now, setNow] = useState(Date.now());
   const [loading, setLoading] = useState(true);
@@ -41,14 +44,16 @@ export default function CollectorDashboard({ compact = false, teamMode = false }
     if (!silent) setLoading(true);
     else setRefreshing(true);
     try {
-      const [portfolioResponse, analyticsResponse, followUpsResponse] = await Promise.all([
+      const [portfolioResponse, analyticsResponse, followUpsResponse, performanceResponse] = await Promise.all([
         apiClient.get('/api/collector/my-portfolio'),
         apiClient.get('/api/collector/analytics'),
         apiClient.get('/api/debt-collection/follow-ups'),
+        apiClient.get('/api/debt-collection/analytics/performance'),
       ]);
       setRecords(portfolioResponse.data.data || []);
       setAnalytics({ ...emptyAnalytics, ...(analyticsResponse.data.data || {}) });
       setFollowUps(followUpsResponse.data.data || []);
+      setPerformance(performanceResponse.data.data || null);
       setError('');
     } catch (loadError) {
       setError(loadError.message || 'Unable to load your collector portfolio.');
@@ -92,15 +97,16 @@ export default function CollectorDashboard({ compact = false, teamMode = false }
         payload,
       );
       const result = response.data.data;
-      setRecords((current) => current.map((record) => (
-        record.id === selectedLoan.id
-          ? {
-            ...result.loan,
-            last_interaction: result.call,
-            interactions: [result.call, ...(record.interactions || []).filter((call) => call.id !== result.call.id)],
-          }
-          : record
-      )));
+      setRecords((current) => current.flatMap((record) => {
+        if (record.id !== selectedLoan.id) return [record];
+        if (result.loan.portfolio_status && result.loan.portfolio_status !== 'ACTIVE') return [];
+        return [{
+          ...result.loan,
+          last_interaction: result.call,
+          history: result.log ? [...(record.history || []), result.log] : (record.history || []),
+          interactions: [result.call, ...(record.interactions || []).filter((call) => call.id !== result.call.id)],
+        }];
+      }));
       setAnalytics((current) => {
         const firstContact = !records.find((record) => record.id === selectedLoan.id)?.last_interaction;
         const nextBreakdown = {
@@ -148,6 +154,23 @@ export default function CollectorDashboard({ compact = false, teamMode = false }
     }
   };
 
+  const downloadPerformanceReport = async (format) => {
+    try {
+      const response = await apiClient.get(
+        `/api/debt-collection/analytics/performance.${format}`,
+        { responseType: 'blob' },
+      );
+      const url = URL.createObjectURL(response.data);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `collector-performance.${format}`;
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (reportError) {
+      setError(reportError.message || 'Unable to export your performance report.');
+    }
+  };
+
   return (
     <section className={`collector-dashboard ${compact ? 'collector-dashboard-compact' : ''}`} id="debt-collection">
       {error && <div className="leave-alert error" role="alert"><AlertCircle size={16} />{error}</div>}
@@ -171,6 +194,32 @@ export default function CollectorDashboard({ compact = false, teamMode = false }
       </div>
 
       <CollectorAnalyticsPanel analytics={analytics} />
+      {performance && (
+        <section className="collector-panel collector-performance-report">
+          <div className="collector-panel-heading">
+            <div><h3>Daily & period performance</h3><p>Portfolio, contact rate, recovery, and PTP fulfillment</p></div>
+            <div className="debt-export-actions">
+              <button type="button" className="leave-secondary-button" onClick={() => downloadPerformanceReport('xlsx')}>Export Excel</button>
+              <button type="button" className="leave-secondary-button" onClick={() => downloadPerformanceReport('pdf')}>Export PDF</button>
+            </div>
+          </div>
+          <div className="report-card-grid">
+            <div className="report-card"><span>Assigned portfolio value</span><strong>{money(performance.assigned_portfolio_value)}</strong></div>
+            <div className="report-card"><span>Accounts dialed</span><strong>{performance.total_accounts_dialed || 0}</strong></div>
+            <div className="report-card"><span>Contact rate</span><strong>{performance.contact_rate || '0'}%</strong></div>
+            <div className="report-card"><span>PTP fulfillment</span><strong>{performance.ptp_fulfillment_rate || '0'}%</strong></div>
+          </div>
+          <div className="report-card-grid">
+            {['daily', 'weekly', 'monthly'].map((period) => (
+              <div className="report-card" key={period}>
+                <span>{period.replace(/^./, (letter) => letter.toUpperCase())} recovery</span>
+                <strong>{money(performance.periods?.[period]?.recovered)}</strong>
+                <small>{performance.periods?.[period]?.calls || 0} calls · {performance.periods?.[period]?.payments || 0} payments</small>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {loading ? (
         <div className="collector-loading" role="status">Loading your portfolio…</div>
@@ -180,6 +229,7 @@ export default function CollectorDashboard({ compact = false, teamMode = false }
             records={orderedRecords}
             search={search}
             onSearch={setSearch}
+            canSendReminders={canSendReminders}
             onLogCall={(record) => {
               if (record?.is_assigned_to_me !== false) setSelectedLoan(record);
             }}
@@ -219,6 +269,21 @@ export default function CollectorDashboard({ compact = false, teamMode = false }
           loan={selectedLoan}
           onClose={() => !saving && setSelectedLoan(null)}
           onSave={saveInteraction}
+          onSendReminder={() => {
+            setReminderLoanIds([selectedLoan.id]);
+            setSelectedLoan(null);
+          }}
+        />
+      )}
+      {reminderLoanIds && (
+        <DebtReminderComposer
+          loanIds={reminderLoanIds}
+          loans={records}
+          onClose={() => setReminderLoanIds(null)}
+          onSent={() => {
+            setReminderLoanIds(null);
+            loadDashboard({ silent: true });
+          }}
         />
       )}
     </section>

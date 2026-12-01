@@ -24,10 +24,12 @@ def test_user_defaults_are_defined_for_lifecycle_flags():
     assert User.is_deleted.default.arg is False
 
 
-def test_only_superuser_accounts_are_classified_as_super_admin():
-    regular_user = User(role="hr_admin", is_superuser=False)
-    super_admin = User(role="hr_admin", is_superuser=True)
+def test_all_legacy_admin_roles_are_classified_as_system_admin():
+    regular_user = User(role="SYSTEM_ADMIN", is_superuser=False)
+    super_admin = User(role="super_admin", is_superuser=False)
+    legacy_superuser = User(role="employee", is_superuser=True)
 
-    assert is_super_admin(regular_user) is False
+    assert is_super_admin(regular_user) is True
     assert is_super_admin(super_admin) is True
+    assert is_super_admin(legacy_superuser) is True
     assert is_super_admin(None) is False

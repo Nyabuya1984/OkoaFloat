@@ -81,6 +81,13 @@ def report_data(report):
     return value if isinstance(value, dict) else {}
 
 
+def report_value(report, key, default=None):
+    value = _value(report, key)
+    if value is not None and value != "":
+        return value
+    return report_data(report).get(key, default)
+
+
 def date_value(value):
     if isinstance(value, datetime):
         return value.date()
@@ -93,7 +100,7 @@ def date_value(value):
 
 
 def category_of(report):
-    category = str(_value(report, "customer_type", "") or "").strip().lower()
+    category = str(report_value(report, "customer_type", "") or "").strip().lower()
     return category if category in DOCUMENT_REQUIREMENTS else "unknown"
 
 
@@ -105,6 +112,9 @@ def document_submitted(report, key):
     documents = _value(report, "documents", {})
     if not isinstance(documents, dict):
         documents = {}
+    legacy_documents = report_data(report).get("documents")
+    if isinstance(legacy_documents, dict):
+        documents = {**legacy_documents, **documents}
     alias = DOCUMENT_ALIASES.get(key)
     # A canonical or known alias is evidence only when explicitly truthy.
     return as_bool(documents.get(key)) or (bool(alias) and as_bool(documents.get(alias)))
@@ -122,12 +132,11 @@ def is_existing(report):
 
 
 def registration_started(report):
-    data = report_data(report)
     return (
-        str(_value(report, "outcome", "") or "").strip().lower()
+        str(report_value(report, "outcome", "") or "").strip().lower()
         in {"ready_to_register", "registered"}
-        or bool(str(data.get("registration_status") or "").strip())
-        or date_value(_value(report, "registration_date")) is not None
+        or bool(str(report_value(report, "registration_status", "") or "").strip())
+        or date_value(report_value(report, "registration_date")) is not None
     )
 
 
@@ -139,7 +148,7 @@ def missing_requirements(report):
         if not document_submitted(report, key)
     )
     for key in WITNESS_REQUIREMENTS:
-        if not str(_value(report, key, "") or "").strip():
+        if not str(report_value(report, key, "") or "").strip():
             missing.append(key)
     return missing
 
@@ -238,8 +247,13 @@ def calculate_employee_performance(employees, reports, from_date=None, to_date=N
             "employee_id": int(_value(employee, "id")),
             "employee_name": _value(employee, "full_name") or "Unnamed employee",
             "complete": 0,
+            "incomplete": 0,
+            "started": 0,
+            "visited": 0,
             "agent_complete": 0,
             "sub_agent_complete": 0,
+            "agent_incomplete": 0,
+            "sub_agent_incomplete": 0,
         }
         for employee in employees
     }
@@ -247,30 +261,61 @@ def calculate_employee_performance(employees, reports, from_date=None, to_date=N
         employee_id = _value(report, "employee_id")
         if employee_id is not None:
             employee_id = int(employee_id)
-        if employee_id not in roster or registration_status(report) != "complete":
-            continue
-        completed_on = date_value(_value(report, "completion_date"))
-        if not completed_on or (from_date and completed_on < from_date) or (to_date and completed_on > to_date):
+        if employee_id not in roster or not is_eligible(report):
             continue
         report_category = category_of(report)
         if category and report_category != category:
             continue
         row = roster[employee_id]
-        row["complete"] += 1
-        if report_category == "sub_agent":
-            row["sub_agent_complete"] += 1
-        elif report_category == "agent":
-            row["agent_complete"] += 1
+        visited_on = date_value(_value(report, "date_visited"))
+        status = registration_status(report)
+        report_date = (
+            date_value(_value(report, "completion_date")) or visited_on
+            if status == "complete"
+            else visited_on
+        )
+        if from_date and (not report_date or report_date < from_date):
+            continue
+        if to_date and (not report_date or report_date > to_date):
+            continue
+        row["visited"] += 1
+        if status != "not_started":
+            row["started"] += 1
+        if status == "incomplete":
+            row["incomplete"] += 1
+            if report_category == "sub_agent":
+                row["sub_agent_incomplete"] += 1
+            elif report_category == "agent":
+                row["agent_incomplete"] += 1
+        if status == "complete":
+            completed_on = date_value(_value(report, "completion_date")) or visited_on
+            row["complete"] += 1
+            if report_category == "sub_agent":
+                row["sub_agent_complete"] += 1
+            elif report_category == "agent":
+                row["agent_complete"] += 1
 
     rows = list(roster.values())
     counts = [row["complete"] for row in rows]
     team_average = sum(counts) / len(counts) if counts else 0
-    rank_by_count = {
-        count: rank
-        for rank, count in enumerate(sorted(set(counts), reverse=True), start=1)
-    }
+    rank_keys = sorted(
+        {
+            (
+                row["agent_complete"],
+                row["sub_agent_complete"],
+                row["complete"],
+            )
+            for row in rows
+        },
+        reverse=True,
+    )
+    rank_by_key = {key: rank for rank, key in enumerate(rank_keys, start=1)}
     for row in rows:
-        row["rank"] = rank_by_count[row["complete"]]
+        row["rank"] = rank_by_key[(
+            row["agent_complete"],
+            row["sub_agent_complete"],
+            row["complete"],
+        )]
         if row["complete"] > team_average:
             row["performance"] = "above_average"
         elif row["complete"] < team_average:

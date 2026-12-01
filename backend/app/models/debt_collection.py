@@ -1,6 +1,9 @@
 from datetime import datetime
 from decimal import Decimal
 
+from sqlalchemy import event
+from sqlalchemy.orm import synonym
+
 from app.extensions import db
 
 
@@ -46,9 +49,19 @@ class DebtCollectionDebtor(db.Model):
     store_number = db.Column(db.String(80), nullable=True, index=True)
     business_name = db.Column(db.String(200), nullable=False, index=True)
     location = db.Column(db.String(180), nullable=True, index=True)
+    secondary_contact_notes = db.Column(db.Text, nullable=True)
+    is_archived = db.Column(db.Boolean, nullable=False, default=False, index=True)
     is_deleted = db.Column(db.Boolean, nullable=False, default=False, index=True)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
     updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    middle_last_name = synonym("other_names")
+    primary_phone = synonym("agent_msisdn")
+    agent_number = synonym("agent_no")
+    business_owner_phone = synonym("owner_msisdn")
+    business_operator_phone = synonym("operator_msisdn")
+    registered_business_name = synonym("business_name")
+    business_location = synonym("location")
 
     loans = db.relationship("DebtCollectionLoan", back_populates="debtor", lazy="dynamic")
     assignments = db.relationship("DebtCollectionAssignment", back_populates="debtor", lazy="dynamic")
@@ -69,6 +82,12 @@ class DebtCollectionLoan(db.Model):
     last_interest_calc_date = db.Column(db.Date, nullable=True)
     no_of_days = db.Column(db.Integer, nullable=True, default=0)
     status = db.Column(db.String(40), nullable=False, default="Active", index=True)
+    portfolio_status = db.Column(
+        db.String(24), nullable=False, default="ACTIVE", index=True
+    )
+    collection_stage = db.Column(
+        db.String(32), nullable=True, index=True
+    )
     is_deleted = db.Column(db.Boolean, nullable=False, default=False, index=True)
     is_archived = db.Column(db.Boolean, nullable=False, default=False, index=True)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
@@ -82,11 +101,37 @@ class DebtCollectionLoan(db.Model):
     status_history = db.relationship("DebtCollectionLoanStatusHistory", back_populates="loan", lazy="dynamic")
     ratings = db.relationship("DebtCollectionCreditRating", back_populates="loan", lazy="dynamic")
 
+    principal_amount = synonym("loan_amount")
+    total_payments_received = synonym("amount_paid")
+    disbursement_date = synonym("loan_date")
+
     @property
     def loan_balance(self):
         if self.imported_balance is not None:
-            return self.imported_balance
-        return self.loan_amount - self.amount_paid
+            return Decimal(str(self.imported_balance))
+        principal = Decimal(str(self.loan_amount or 0))
+        payments = Decimal(str(self.amount_paid or 0))
+        return principal - payments
+
+    @property
+    def outstanding_amount(self):
+        return max(Decimal("0.00"), self.loan_balance)
+
+    @property
+    def days_since_disbursed(self):
+        return max(0, (datetime.utcnow().date() - self.loan_date).days) if self.loan_date else 0
+
+    @property
+    def assigned_collector_id(self):
+        assignment = self.assignments.filter_by(is_active=True).order_by(
+            DebtCollectionAssignment.assigned_at.desc(),
+            DebtCollectionAssignment.id.desc(),
+        ).first()
+        return assignment.collector_id if assignment else None
+
+    @property
+    def loans_borrowed(self):
+        return self.debtor.loans.filter_by(is_deleted=False).count()
 
 
 class DebtCollectionAssignment(db.Model):
@@ -132,6 +177,60 @@ class DebtCollectionCallLog(db.Model):
     parent_call = db.relationship("DebtCollectionCallLog", remote_side=[id], backref=db.backref("corrections", lazy="dynamic"))
 
 
+class DebtCollectionLog(db.Model):
+    __tablename__ = "debt_collection_logs"
+
+    id = db.Column(db.Integer, primary_key=True)
+    debtor_id = db.Column(db.Integer, nullable=False, index=True)
+    loan_id = db.Column(db.Integer, nullable=True, index=True)
+    collector_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
+    called_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
+    disposition = db.Column(db.String(40), nullable=False, index=True)
+    promised_amount = db.Column(db.Numeric(14, 2), nullable=True)
+    promised_date = db.Column(db.Date, nullable=True)
+    next_followup_at = db.Column(db.DateTime, nullable=True)
+    amount_paid_reported = db.Column(db.Numeric(14, 2), nullable=True)
+    notes = db.Column(db.Text, nullable=True)
+
+    collector = db.relationship(
+        "User",
+        foreign_keys=[collector_id],
+        backref=db.backref("debt_collection_logs", lazy="dynamic"),
+    )
+
+
+@event.listens_for(DebtCollectionLoan, "before_insert")
+@event.listens_for(DebtCollectionLoan, "before_update")
+def _sync_debt_collection_loan_lifecycle(mapper, connection, loan):
+    status = str(loan.status or "").strip().lower().replace(" ", "_")
+    if loan.is_archived or loan.is_deleted:
+        loan.portfolio_status = "ARCHIVED"
+        loan.collection_stage = None
+    elif status == "written_off":
+        loan.portfolio_status = "WRITTEN_OFF"
+        loan.collection_stage = None
+    elif status == "settled" or loan.loan_balance <= 0:
+        loan.status = "settled"
+        loan.portfolio_status = "SETTLED_PAID"
+        loan.collection_stage = None
+    else:
+        loan.portfolio_status = "ACTIVE"
+        if loan.collection_stage not in {
+            "NEW_ASSIGNMENT",
+            "IN_NEGOTIATION",
+            "PROMISE_TO_PAY_ACTIVE",
+            "BROKEN_PROMISE",
+            "UNREACHABLE",
+        }:
+            loan.collection_stage = "NEW_ASSIGNMENT"
+
+
+@event.listens_for(DebtCollectionLog, "before_update")
+@event.listens_for(DebtCollectionLog, "before_delete")
+def _prevent_debt_collection_log_mutation(mapper, connection, log):
+    raise ValueError("Debt collection audit logs are immutable")
+
+
 class DebtCollectionPayment(db.Model):
     __tablename__ = "debt_collection_payments"
 
@@ -142,6 +241,7 @@ class DebtCollectionPayment(db.Model):
     payment_date = db.Column(db.Date, nullable=False)
     payment_type = db.Column(db.String(40), nullable=False, default="partial")
     notes = db.Column(db.Text, nullable=True)
+    external_reference = db.Column(db.String(120), nullable=True, unique=True, index=True)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
 
     loan = db.relationship("DebtCollectionLoan", back_populates="payments")
@@ -240,3 +340,88 @@ class DebtCollectionImportIssue(db.Model):
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
 
     job = db.relationship("DebtCollectionImportJob", back_populates="issues")
+
+
+class DebtCollectionMessageTemplate(db.Model):
+    __tablename__ = "debt_collection_message_templates"
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(120), nullable=False)
+    message_template = db.Column(db.Text, nullable=False)
+    created_by_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    creator = db.relationship("User", foreign_keys=[created_by_id])
+
+
+class DebtCollectionReminderCampaign(db.Model):
+    __tablename__ = "debt_collection_reminder_campaigns"
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(160), nullable=False)
+    message_template = db.Column(db.Text, nullable=False)
+    phone_field = db.Column(db.String(20), nullable=False, default="agent")
+    status = db.Column(db.String(20), nullable=False, default="QUEUED", index=True)
+    scheduled_at = db.Column(db.DateTime, nullable=True, index=True)
+    timezone_name = db.Column(db.String(64), nullable=False, default="Africa/Nairobi")
+    recipient_count = db.Column(db.Integer, nullable=False, default=0)
+    sent_count = db.Column(db.Integer, nullable=False, default=0)
+    failed_count = db.Column(db.Integer, nullable=False, default=0)
+    excluded_count = db.Column(db.Integer, nullable=False, default=0)
+    skipped_count = db.Column(db.Integer, nullable=False, default=0)
+    started_at = db.Column(db.DateTime, nullable=True)
+    completed_at = db.Column(db.DateTime, nullable=True)
+    created_by_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=False, index=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    creator = db.relationship("User", foreign_keys=[created_by_id])
+    recipients = db.relationship(
+        "DebtCollectionReminderRecipient",
+        back_populates="campaign",
+        cascade="all, delete-orphan",
+        lazy="dynamic",
+    )
+
+
+class DebtCollectionReminderRecipient(db.Model):
+    __tablename__ = "debt_collection_reminder_recipients"
+    __table_args__ = (
+        db.UniqueConstraint("campaign_id", "loan_id", name="uq_debt_reminder_campaign_loan"),
+    )
+
+    id = db.Column(db.Integer, primary_key=True)
+    campaign_id = db.Column(
+        db.Integer,
+        db.ForeignKey("debt_collection_reminder_campaigns.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    loan_id = db.Column(
+        db.Integer,
+        db.ForeignKey("debt_collection_loans.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    debtor_id = db.Column(
+        db.Integer,
+        db.ForeignKey("debt_collection_debtors.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    snapshot_name = db.Column(db.String(255), nullable=False)
+    snapshot_phone = db.Column(db.String(40), nullable=False)
+    snapshot_balance = db.Column(db.Numeric(14, 2), nullable=False)
+    personalized_message = db.Column(db.Text, nullable=False)
+    status = db.Column(db.String(20), nullable=False, default="PENDING", index=True)
+    attempts = db.Column(db.Integer, nullable=False, default=0)
+    last_error = db.Column(db.Text, nullable=True)
+    provider_reference = db.Column(db.String(120), nullable=True)
+    sent_at = db.Column(db.DateTime, nullable=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    campaign = db.relationship("DebtCollectionReminderCampaign", back_populates="recipients")
+    loan = db.relationship("DebtCollectionLoan")
+    debtor = db.relationship("DebtCollectionDebtor")

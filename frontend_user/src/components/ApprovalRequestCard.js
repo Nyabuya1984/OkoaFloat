@@ -48,21 +48,19 @@ export default function ApprovalRequestCard({
           ))}
         </div>
       )}
-      {(request.employee_signature || request.handover_signature || request.supervisor_signature || request.hr_manager) && (
+      {(request.employee_signature || request.handover_signature || request.supervisor_signature || request.verification_manager) && (
         <div className="approval-request-signoffs">
           {request.employee_signature && <p><strong>Employee signature</strong> {request.employee_signature} · {request.declaration_date || 'Date not recorded'}</p>}
           {request.handover_signature && <p><strong>Delegate</strong> {request.handover_name} · {request.handover_signature} · {request.handover_signature_date}</p>}
           {request.supervisor_signature && <p><strong>Immediate supervisor</strong> {request.supervisor_name} · {request.supervisor_signature} · {request.supervisor_decision_date?.slice(0, 10)}</p>}
-          {request.hr_manager && <p><strong>HR Manager</strong> {request.hr_manager} · {request.hr_verification_date?.slice(0, 10)}</p>}
         </div>
       )}
-      {request.hr_leave_summary?.length > 0 && (
-        <div className="approval-hr-summary">
-          <h4>HR official use only</h4>
+      {request.leave_summary?.length > 0 && (
+        <div className="approval-verification-summary">
           <div className="leave-table-wrap">
             <table className="leave-table">
               <thead><tr><th>Leave type</th><th>Entitlement</th><th>Requested</th><th>Leave taken</th><th>Leave balance</th></tr></thead>
-              <tbody>{request.hr_leave_summary.map((balance) => (
+              <tbody>{request.leave_summary.map((balance) => (
                 <tr key={balance.code}>
                   <td>{balance.name}</td>
                   <td>{balance.entitlement}</td>

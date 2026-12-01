@@ -43,15 +43,18 @@ def test_compose_otp_message():
     assert "account recovery" in msg_recovery
 
 
-def test_send_sms_disabled(monkeypatch):
-    monkeypatch.setenv("SMS_ENABLED", "false")
+def test_send_sms_disabled(app, monkeypatch):
+    monkeypatch.setitem(app.config, "SMS_ENABLED", False)
     success, detail = send_sms("+254712345678", "Test")
     assert success is False
     assert "disabled" in detail
 
 
-def test_send_sms_missing_credentials(monkeypatch):
-    monkeypatch.setenv("SMS_ENABLED", "true")
+def test_send_sms_missing_credentials(app, monkeypatch):
+    monkeypatch.setitem(app.config, "SMS_ENABLED", True)
+    monkeypatch.setitem(app.config, "ONFON_ACCESS_KEY", "")
+    monkeypatch.setitem(app.config, "ONFON_API_KEY", "")
+    monkeypatch.setitem(app.config, "ONFON_CLIENT_ID", "")
     monkeypatch.setenv("ONFON_ACCESS_KEY", "")
     monkeypatch.setenv("ONFON_API_KEY", "")
     monkeypatch.setenv("ONFON_CLIENT_ID", "")
@@ -60,12 +63,12 @@ def test_send_sms_missing_credentials(monkeypatch):
     assert "incomplete" in detail
 
 
-def test_send_sms_success(monkeypatch):
-    monkeypatch.setenv("SMS_ENABLED", "true")
-    monkeypatch.setenv("ONFON_ACCESS_KEY", "test-access-key")
-    monkeypatch.setenv("ONFON_API_KEY", "test-api-key")
-    monkeypatch.setenv("ONFON_CLIENT_ID", "test-client-id")
-    monkeypatch.setenv("ONFON_SENDER_ID", "OKOAFLOAT")
+def test_send_sms_success(app, monkeypatch):
+    monkeypatch.setitem(app.config, "SMS_ENABLED", True)
+    monkeypatch.setitem(app.config, "ONFON_ACCESS_KEY", "test-access-key")
+    monkeypatch.setitem(app.config, "ONFON_API_KEY", "test-api-key")
+    monkeypatch.setitem(app.config, "ONFON_CLIENT_ID", "test-client-id")
+    monkeypatch.setitem(app.config, "ONFON_SENDER_ID", "OkoaFloat")
 
     mock_resp = MagicMock()
     mock_resp.status = 200
@@ -84,16 +87,16 @@ def test_send_sms_success(monkeypatch):
         req = mock_urlopen.call_args[0][0]
         assert req.headers["Accesskey"] == "test-access-key"
         payload = json.loads(req.data.decode("utf-8"))
-        assert payload["SenderId"] == "OKOAFLOAT"
+        assert payload["SenderId"] == "OkoaFloat"
         assert payload["MessageParameters"][0]["Number"] == "254712345678"
         assert payload["MessageParameters"][0]["Text"] == "Your code is 123456"
 
 
-def test_send_sms_rejection(monkeypatch):
-    monkeypatch.setenv("SMS_ENABLED", "true")
-    monkeypatch.setenv("ONFON_ACCESS_KEY", "test-access-key")
-    monkeypatch.setenv("ONFON_API_KEY", "test-api-key")
-    monkeypatch.setenv("ONFON_CLIENT_ID", "test-client-id")
+def test_send_sms_rejection(app, monkeypatch):
+    monkeypatch.setitem(app.config, "SMS_ENABLED", True)
+    monkeypatch.setitem(app.config, "ONFON_ACCESS_KEY", "test-access-key")
+    monkeypatch.setitem(app.config, "ONFON_API_KEY", "test-api-key")
+    monkeypatch.setitem(app.config, "ONFON_CLIENT_ID", "test-client-id")
 
     mock_resp = MagicMock()
     mock_resp.status = 200
@@ -110,11 +113,11 @@ def test_send_sms_rejection(monkeypatch):
         assert "source_address filter mismatch" in detail
 
 
-def test_send_sms_network_error(monkeypatch):
-    monkeypatch.setenv("SMS_ENABLED", "true")
-    monkeypatch.setenv("ONFON_ACCESS_KEY", "test-access-key")
-    monkeypatch.setenv("ONFON_API_KEY", "test-api-key")
-    monkeypatch.setenv("ONFON_CLIENT_ID", "test-client-id")
+def test_send_sms_network_error(app, monkeypatch):
+    monkeypatch.setitem(app.config, "SMS_ENABLED", True)
+    monkeypatch.setitem(app.config, "ONFON_ACCESS_KEY", "test-access-key")
+    monkeypatch.setitem(app.config, "ONFON_API_KEY", "test-api-key")
+    monkeypatch.setitem(app.config, "ONFON_CLIENT_ID", "test-client-id")
 
     with patch("urllib.request.urlopen", side_effect=urllib.error.URLError("Connection refused")):
         success, detail = send_sms("+254712345678", "Test")
@@ -122,9 +125,10 @@ def test_send_sms_network_error(monkeypatch):
         assert "Failed to deliver SMS" in detail
 
 
-def test_otp_messages():
+def test_otp_messages(app, monkeypatch):
+    monkeypatch.setitem(app.config, "TESTING", False)
     msg = _otp_generated_message("verification", sms_sent=True)
-    assert "accepted your 6-digit verification code request" in msg
+    assert "SMS provider accepted your 6-digit verification code request" in msg
     assert "Delivery to your phone is not confirmed" in msg
 
     msg_masked = _otp_generated_message("verification", sms_sent=True, phone_number="+254712345678")
@@ -132,13 +136,14 @@ def test_otp_messages():
     assert "Delivery to your phone is not confirmed" in msg_masked
 
     msg_dev = _otp_generated_message("verification", sms_sent=False)
-    assert "couldn't send" in msg_dev
+    assert "couldn't send a verification code by SMS or email" in msg_dev
 
-    reset_sms = _password_reset_message(sms_sent=True, phone_number="+254712345678")
-    assert "sent to your phone number ending in ...5678" in reset_sms
+    reset_sms = _password_reset_message()
+    assert "verification code request has been processed" in reset_sms
 
-    reset_dev = _password_reset_message(sms_sent=False)
-    assert "couldn't send" in reset_dev
+    monkeypatch.setitem(app.config, "TESTING", True)
+    reset_dev = _password_reset_message()
+    assert "verification code was generated" in reset_dev
 
 
 if __name__ == "__main__":

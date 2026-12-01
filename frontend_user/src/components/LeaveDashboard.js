@@ -11,6 +11,7 @@ import {
   getTeamCalendar,
   getHandoverUsers,
   remindHandoverDelegate,
+  renominateHandover,
 } from '../services/leaveApi';
 import { deleteProfilePhoto, updateProfile, uploadProfilePhoto } from '../services/profileApi';
 import './LeaveDashboard.css';
@@ -18,12 +19,12 @@ import HandoverAcceptance from './HandoverAcceptance';
 import HandoverReportForm from './HandoverReportForm';
 import ApprovalRequestCard from './ApprovalRequestCard';
 import ManagedUsersPanel from './ManagedUsersPanel';
-import HrOperationsPanel from './HrOperationsPanel';
-import HrModulePanel from './HrModulePanel';
 import SalesDailyReportForm from './SalesDailyReportForm';
 import SalesReportsPanel from './SalesReportsPanel';
 import SalesReportsPage from './SalesReportsPage';
+import { SalesAppointmentReminderSettings } from './SalesReportActionSections';
 import LeaveApplicationWizard from './LeaveApplicationWizard';
+import LeaveHistoryReport from './LeaveHistoryReport';
 import TeamCalendarSection from './TeamCalendarSection';
 import { getAuthToken, refreshAuthToken } from '../services/authStorage';
 import { apiUrl, readJsonResponse } from '../services/apiConfig';
@@ -31,8 +32,11 @@ import SalesV2DashboardWidgets from './sales/SalesV2DashboardWidgets';
 import DebtCollectionPage from './DebtCollectionPage';
 import {
   canAccessDashboardFeature,
+  departmentRoleFor,
+  departmentRoleLabels,
   isDebtCollectionAssignment,
   isGeneralManagerUser,
+  normalizeRole,
 } from '../navigation';
 import { LocationSharingAdminPanel, LocationTrackingScheduleSettings } from './OrganizationPages';
 import DashboardLanding from './DashboardLanding';
@@ -44,13 +48,15 @@ const emptyForm = {
 const defaultWorkflowSettings = {
   handover_threshold_days: 2,
   handover_report_threshold_days: 3,
-  approval_routing: 'manager_then_hr',
-  hr_verification_required: true,
   require_delegate_for_extended_leave: true,
 };
 const departmentPageOptions = [
+  ['mfloat', 'M-Float CRM'],
+  ['client-registration', 'Add Client'],
   ['sales-reports', 'Sales reports'],
+  ['telesales', 'Telesales'],
   ['organization-live', 'Live field locations'],
+  ['sales-live-tracking', 'Sales live tracking'],
   ['debt-collection', 'Debt Collection'],
   ['customer-care-logs', 'Call Logs'],
   ['customer-care-new', 'Log Phone Call'],
@@ -66,31 +72,29 @@ const departmentPageOptions = [
   ['okia-agent-shift-matrix', 'Agent shift matrix'],
   ['okia-concern-report', 'Concern report'],
   ['okia-escalation-report', 'Escalation report'],
-  ['hr-module', 'HR module'],
-  ['hr-verification', 'HR verification'],
 ];
 const pagePaths = {
   dashboard: '/dashboard',
   'apply-leave': '/dashboard/leave/apply',
   'my-leave': '/dashboard/leave',
+  'leave-settings': '/dashboard/leave/settings',
+  'leave-reports': '/dashboard/leave/reports',
   history: '/dashboard/history',
   delegations: '/dashboard/handover',
   approvals: '/dashboard/leave/approvals',
   'team-calendar': '/dashboard/calendar',
   calendar: '/dashboard/calendar',
+  'client-registration': '/dashboard/reports/sales/add-client',
   'sales-reports': '/dashboard/reports/sales',
+  'sales-documentfollowup': '/dashboard/reports/sales/document-follow-up',
+  telesales: '/dashboard/sales/telesales',
   'debt-collection': '/dashboard/debt-collection',
-  'hr-module': '/dashboard/hr',
-  'hr-verification': '/dashboard/hr/verification',
   users: '/dashboard/employees',
   employees: '/dashboard/employees',
   departments: '/dashboard/departments',
   profile: '/dashboard/profile/edit',
   'dashboard-feature-access': '/dashboard/settings',
   'dashboard-settings': '/dashboard/settings',
-  'leave-policies': '/dashboard/leave-policies',
-  'leave-balances': '/dashboard/leave-balances',
-  'leave-management-history': '/dashboard/leave-management/history',
 };
 
 const formatDate = (value) => {
@@ -101,6 +105,16 @@ const formatDate = (value) => {
 };
 
 const statusClass = (status) => `leave-status leave-status-${String(status).toLowerCase()}`;
+const workflowStateAliases = {
+  PENDING_HANDOVER: 'handover_pending',
+  PENDING_DEPT_MANAGER: 'department_manager_pending',
+  PENDING_GENERAL_MANAGER: 'general_manager_pending',
+  HANDOVER_REJECTED: 'rejected',
+  REJECTED: 'rejected',
+  REJECTED_BY_DEPT_MANAGER: 'rejected',
+  REJECTED_BY_GM: 'rejected',
+  APPROVED: 'approved',
+};
 const organizationRoleLabels = {
   general_manager: 'General Manager',
   department_manager: 'Department Manager',
@@ -112,25 +126,149 @@ const managerRoleByPosition = {
   team_leader: 'department_manager',
   field_agent: 'team_leader',
 };
-const departmentRoleFor = (department) => {
-  const normalized = String(department || '').toLowerCase();
-  if (normalized.includes('sales') || normalized.includes('marketing')) return 'sales';
-  if (normalized.includes('debt') || normalized.includes('collection')) return 'debt_collection';
-  if (normalized.includes('care')) return 'customer_care';
-  return '';
-};
 const workflowLabel = (request) => ({
   handover_pending: 'Waiting for delegate',
   team_leader_pending: 'Waiting for Team Leader',
   department_manager_pending: 'Waiting for Department Manager',
   general_manager_pending: 'Waiting for General Manager',
-  hr_verification: 'Waiting for HR verification',
-  approved: 'Approved · awaiting HR',
+  PENDING_HANDOVER: 'Waiting for handover SMS reply',
+  PENDING_DEPT_MANAGER: 'Waiting for Department Manager',
+  PENDING_GENERAL_MANAGER: 'Waiting for General Manager',
+  HANDOVER_REJECTED: 'Rejected by handover person',
+  REJECTED: 'Rejected',
+  REJECTED_BY_DEPT_MANAGER: 'Rejected by Department Manager',
+  REJECTED_BY_GM: 'Rejected by General Manager',
+  APPROVED: 'Approved',
+  manager_verification: 'Waiting for Administration verification',
+  approved: 'Approved',
   completed: 'Completed',
   rejected: 'Rejected',
   deferred: 'Deferred',
 }[request.workflow_state] || request.status || 'Submitted');
-const workflowStatusClass = (request) => statusClass(request.workflow_state || request.status);
+const workflowStatusClass = (request) => statusClass(
+  workflowStateAliases[request.workflow_state] || request.workflow_state || request.status
+);
+
+const LeaveWorkflowSettingsPanel = ({ settings, onChange, onSave }) => (
+  <section className="admin-card" id="workflow-settings" aria-labelledby="leave-workflow-settings-title">
+    <div className="leave-section-heading">
+      <div>
+        <p className="leave-kicker">LEAVE SETTINGS</p>
+        <h2 id="leave-workflow-settings-title">Handover requirements</h2>
+      </div>
+    </div>
+    <p className="leave-muted">
+      Leave approval always follows two stages: Department Manager, then General Manager.
+      Each manager can approve or reject in the system or by replying to SMS.
+    </p>
+    <form onSubmit={onSave} className="admin-form">
+      <div className="leave-form-row">
+        <label>
+          Require handover above (working days)
+          <input
+            type="number"
+            min="1"
+            max="365"
+            value={settings.handover_threshold_days}
+            onChange={(event) => onChange({
+              ...settings,
+              handover_threshold_days: Number(event.target.value),
+            })}
+            required
+          />
+        </label>
+        <label>
+          Require full report above (working days)
+          <input
+            type="number"
+            min="1"
+            max="365"
+            value={settings.handover_report_threshold_days}
+            onChange={(event) => onChange({
+              ...settings,
+              handover_report_threshold_days: Number(event.target.value),
+            })}
+            required
+          />
+        </label>
+      </div>
+      <label className="checkbox-row">
+        <input
+          type="checkbox"
+          checked={settings.require_delegate_for_extended_leave}
+          onChange={(event) => onChange({
+            ...settings,
+            require_delegate_for_extended_leave: event.target.checked,
+          })}
+        />
+        Require a handover delegate for extended leave
+      </label>
+      <div className="leave-modal-actions">
+        <button type="submit" className="leave-primary-button">Save leave settings</button>
+      </div>
+    </form>
+  </section>
+);
+
+const HandoverResponse = ({ request, onComplete }) => {
+  if (request.workflow_state === 'PENDING_HANDOVER') {
+    return <HandoverAcceptance requestId={request.id} onComplete={onComplete} />;
+  }
+  if (request.handover_status === 'rejected') {
+    return <p className="leave-muted">This handover was declined. The applicant can nominate another colleague.</p>;
+  }
+  if (request.handover_statement && !request.handover_statement.startsWith('DECLINED:')) {
+    return <HandoverReportForm requestId={request.id} readOnly />;
+  }
+  return <HandoverAcceptance requestId={request.id} onComplete={onComplete} />;
+};
+
+const HandoverRenomination = ({ request, colleagues, onComplete }) => {
+  const [handoverUserId, setHandoverUserId] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const submit = async () => {
+    if (!handoverUserId) {
+      setError('Choose an active colleague to continue.');
+      return;
+    }
+    setBusy(true);
+    setError('');
+    try {
+      await renominateHandover(request.id, handoverUserId);
+      await onComplete();
+    } catch (requestError) {
+      setError(requestError.message || 'Unable to nominate another colleague.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <article className="profile-summary">
+      <strong>Choose another handover colleague for request #{request.id}</strong>
+      <p className="leave-muted">Your leave request remains pending and will return to management after the new colleague accepts.</p>
+      <div className="leave-form-row">
+        <label>
+          Handover colleague
+          <select value={handoverUserId} onChange={(event) => setHandoverUserId(event.target.value)}>
+            <option value="">Select an active colleague</option>
+            {colleagues.map((colleague) => (
+              <option value={colleague.id} key={colleague.id}>
+                {colleague.name || colleague.full_name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <button type="button" className="leave-primary-button" disabled={busy || !handoverUserId} onClick={submit}>
+          {busy ? 'Sending request…' : 'Nominate colleague'}
+        </button>
+      </div>
+      {error && <p className="leave-error" role="alert">{error}</p>}
+    </article>
+  );
+};
 
 const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handleLogout }) => {
   const navigate = useNavigate();
@@ -167,7 +305,7 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
   const [organizationalCandidates, setOrganizationalCandidates] = useState([]);
   const [adminLeaveTypes, setAdminLeaveTypes] = useState([]);
   const [adminWorkflowSettings, setAdminWorkflowSettings] = useState(defaultWorkflowSettings);
-  const [dashboardRoleFeatures, setDashboardRoleFeatures] = useState({ EMPLOYEE: { sales_reports: true, debt_collection: true }, MANAGER: { sales_reports: true, debt_collection: true }, HR_ADMIN: { sales_reports: true, debt_collection: true }, SYSTEM_ADMIN: { sales_reports: true, debt_collection: true }, SUPER_ADMIN: { sales_reports: true, debt_collection: true } });
+  const [dashboardRoleFeatures, setDashboardRoleFeatures] = useState({ EMPLOYEE: { sales_reports: true, debt_collection: true }, MANAGER: { sales_reports: true, debt_collection: true }, SYSTEM_ADMIN: { sales_reports: true, debt_collection: true } });
   const [userDuties, setUserDuties] = useState({});
   const [userDutySearch, setUserDutySearch] = useState('');
   const [securityEvents, setSecurityEvents] = useState([]);
@@ -210,11 +348,11 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
     || currentUser?.department
     || '';
   const isOrgApprover = ['general_manager', 'department_manager', 'team_leader'].includes(organizationalRole);
-  const canAssignEmployeeDuties = role === 'super_admin' || currentUser?.is_superuser === true;
   const isManager = role === 'manager';
-  const isHr = ['hr_admin', 'system_admin'].includes(role);
-  const isSuperAdmin = role === 'super_admin' || currentUser?.is_superuser === true || role === 'system_admin' || (role === 'hr_admin' && currentUser?.is_superuser === true);
-  const canConfigureDepartmentPages = role === 'super_admin' || currentUser?.is_superuser === true;
+  const isHr = role === 'system_admin';
+  const isSuperAdmin = normalizeRole(role) === 'system_admin' || currentUser?.is_superuser === true;
+  const canAssignEmployeeDuties = isSuperAdmin;
+  const canConfigureDepartmentPages = isSuperAdmin;
   const managerRole = managerRoleByPosition[adminForm.organizational_role];
   const managerCandidates = organizationalCandidates.filter((candidate) => (
     candidate.organizational_role === managerRole
@@ -225,8 +363,7 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
       )?.id
     )
   ));
-  const canManageLeaveSettings = ['hr_admin', 'system_admin', 'super_admin'].includes(role)
-    || currentUser?.is_superuser === true;
+  const canManageLeaveSettings = isSuperAdmin || isGeneralManagerUser(currentUser);
   const canApprove = isHr || isSuperAdmin || isOrgApprover;
   const canEditOperations = isManager || isHr || isSuperAdmin
     || ['department_manager', 'team_leader'].includes(organizationalRole);
@@ -237,11 +374,21 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
       || /sales|marketing/i.test(assignedDepartment)
     )
     && !isSuperAdmin;
+  const canApproveSalesAppointments = isSuperAdmin
+    || organizationalRole === 'general_manager'
+    || (
+      ['department_manager', 'team_leader'].includes(organizationalRole)
+      && /sales|marketing/i.test(assignedDepartment)
+    );
   const filteredDutyUsers = adminUsers.filter((user) => {
     const query = userDutySearch.trim().toLowerCase();
     return !query || [user.full_name, user.email, user.employee_id].some((value) => String(value || '').toLowerCase().includes(query));
   });
   const canViewEmployeePerformance = isGeneralManagerUser(currentUser)
+    || (
+      isManager
+      && canAccessDashboardFeature(currentUser, 'sales_reports', dashboardFeatures)
+    )
     || (
       ['team_leader', 'department_manager'].includes(organizationalRole)
       && /sales|marketing/i.test(assignedDepartment)
@@ -318,7 +465,7 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
     setLoading(true);
     setMessage(null);
     try {
-      if (['dashboard', 'my-leave', 'apply-leave'].includes(page)) {
+      if (['dashboard', 'my-leave', 'apply-leave', 'leave-reports'].includes(page)) {
         setOverview(await getLeaveOverview());
       }
       if (page === 'history') {
@@ -330,7 +477,7 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
       if (page === 'apply-leave') {
         setHandoverUsers((await getHandoverUsers()).data || []);
       }
-      if (['approvals', 'hr-verification'].includes(page)) {
+      if (['approvals', ''].includes(page)) {
         setPendingRequests((await getPendingLeaveRequests()).data || []);
       }
       if (page === 'dashboard' && (isGeneralManagerUser(currentUser) || isDepartmentManagerTier || isTeamLeaderTier)) {
@@ -345,7 +492,18 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
         if (!response.ok) throw new Error(payload.error?.message || 'Unable to load sales reports.');
         setSalesReports(payload.data || []);
       }
-      if (['admin', 'employees', 'departments', 'dashboard-settings', 'hr-module'].includes(page)) {
+      if (
+        page === 'apply-leave'
+        || (canManageLeaveSettings && ['dashboard', 'admin', 'approvals', 'leave-settings'].includes(page))
+      ) {
+        const response = await fetch(apiUrl('/api/auth/admin/workflow-settings'), {
+          headers: { Authorization: `Bearer ${getAuthToken()}` },
+        });
+        const payload = await readJsonResponse(response, 'The server responded unexpectedly.');
+        if (!response.ok) throw new Error(payload.error?.message || 'Unable to load leave settings.');
+        setAdminWorkflowSettings({ ...defaultWorkflowSettings, ...payload.data });
+      }
+      if (['admin', 'employees', 'departments', 'dashboard-settings'].includes(page)) {
         await loadRouteAdminData(page);
       }
     } catch (error) {
@@ -394,10 +552,10 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
     try {
       const headers = { Authorization: `Bearer ${getAuthToken()}` };
       const requests = [];
-      if (['employees', 'admin', 'hr-module'].includes(requestedPage)) {
+      if (['employees', 'admin'].includes(requestedPage)) {
         requests.push(['users', fetch(apiUrl('/api/auth/admin/users'), { headers })]);
       }
-      if (['admin', 'employees', 'departments', 'hr-module'].includes(requestedPage)) {
+      if (['admin', 'employees', 'departments'].includes(requestedPage)) {
         requests.push(['departments', fetch(apiUrl('/api/auth/admin/departments'), { headers })]);
       }
       if (requestedPage === 'admin') {
@@ -498,7 +656,10 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
       setAdminUsers(usersPayload.data || []);
       setAdminDepartments(departmentsPayload.data || []);
       setAdminLeaveTypes(leaveTypesPayload.data || []);
-      setAdminWorkflowSettings(workflowPayload.data || defaultWorkflowSettings);
+      setAdminWorkflowSettings({
+        ...defaultWorkflowSettings,
+        ...(workflowPayload.data || {}),
+      });
       setSecurityEvents(securityPayload.data || []);
       setAdminAudit(auditPayload.data || []);
       setAdminHealth(healthPayload.data || { database: 'unknown', uploads_ready: false, active_users: 0, pending_users: 0 });
@@ -509,9 +670,7 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
           featuresPayload.data.roles || {
             EMPLOYEE: { sales_reports: true, debt_collection: true },
             MANAGER: { sales_reports: true, debt_collection: true },
-            HR_ADMIN: { sales_reports: true, debt_collection: true },
             SYSTEM_ADMIN: { sales_reports: true, debt_collection: true },
-            SUPER_ADMIN: { sales_reports: true, debt_collection: true },
           }
         );
       }
@@ -569,9 +728,7 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
           if (payload.data.roles) setDashboardRoleFeatures({
             EMPLOYEE: { sales_reports: true, debt_collection: true, ...(payload.data.roles.EMPLOYEE || {}) },
             MANAGER: { sales_reports: true, debt_collection: true, ...(payload.data.roles.MANAGER || {}) },
-            HR_ADMIN: { sales_reports: true, debt_collection: true, ...(payload.data.roles.HR_ADMIN || {}) },
             SYSTEM_ADMIN: { sales_reports: true, debt_collection: true, ...(payload.data.roles.SYSTEM_ADMIN || {}) },
-            SUPER_ADMIN: { sales_reports: true, debt_collection: true, ...(payload.data.roles.SUPER_ADMIN || {}) },
           });
         })
         .catch((error) => {
@@ -711,16 +868,15 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
       if (!response.ok) throw new Error(payload?.error?.message || 'Unable to update workflow settings.');
       setAdminWorkflowSettings(payload.data || defaultWorkflowSettings);
       setMessage({ type: 'success', text: payload.message || 'Workflow settings updated.' });
-      await loadSuperAdminData();
     } catch (error) {
       setMessage({ type: 'error', text: error.message });
     }
   };
 
   const sanitizeAdminRoleAssignment = (roleValue, isSuperUserValue = false) => {
-    const normalized = String(roleValue || 'employee').trim().toLowerCase();
-    const allowedRoles = ['employee', 'manager', 'hr_admin', 'system_admin'];
-    const nextRole = normalized === 'super_admin' ? 'system_admin' : allowedRoles.includes(normalized) ? normalized : 'employee';
+    const normalized = normalizeRole(roleValue);
+    const allowedRoles = ['employee', 'manager', 'system_admin'];
+    const nextRole = allowedRoles.includes(normalized) ? normalized : 'employee';
     return { role: nextRole, is_superuser: false };
   };
 
@@ -1066,7 +1222,9 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
   const pendingCount = overview.requests.filter((request) => request.status === 'pending').length;
   const usedDays = overview.balances.reduce((sum, balance) => sum + Number(balance.used_days || 0), 0);
   const availableDays = overview.balances.reduce((sum, balance) => sum + Number(balance.available_days || 0), 0);
-  const leaveTypeName = (request) => overview.types.find((type) => type.id === request.leave_type_id)?.name || `Leave #${request.leave_type_id}`;
+  const leaveTypeName = (request) => request.type_name
+    || overview.types.find((type) => String(type.id) === String(request.leave_type_id))?.name
+    || `Leave #${request.leave_type_id}`;
   const calendarDate = calendarMonth;
   const calendarDays = Array.from({ length: new Date(calendarDate.getFullYear(), calendarDate.getMonth() + 1, 0).getDate() }, (_, index) => index + 1);
   const calendarOffset = calendarDate.getDay();
@@ -1077,7 +1235,10 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
     const requestEnd = request.end_date || requestStart;
     const name = (request.requester_name || request.user_name || '').toLowerCase();
     const region = `${request.country || ''} ${request.city || ''} ${request.region || ''}`.toLowerCase();
-    const status = request.workflow_state || request.status || '';
+    const status = workflowStateAliases[request.workflow_state]
+      || request.workflow_state
+      || request.status
+      || '';
     return (!reportFilters.from || requestEnd >= reportFilters.from)
       && (!reportFilters.to || requestStart <= reportFilters.to)
       && (!reportFilters.user || name.includes(reportFilters.user.toLowerCase()))
@@ -1118,7 +1279,6 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
       loading={loading}
       message={message}
       canAccessSalesReports={canAccessSalesReports}
-      isSalesRepresentative={isSalesEmployee}
       canViewEmployeePerformance={canViewEmployeePerformance}
       canAccessDebtCollection={canAccessDebtCollection}
       onNavigate={(target) => navigate(pagePaths[target] || '/dashboard')}
@@ -1130,21 +1290,18 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
       dashboard: 'Dashboard',
       'apply-leave': 'Apply for leave',
       'my-leave': 'My leave',
+      'leave-settings': 'Leave settings',
       history: 'Leave history',
       delegations: 'Handover reports',
       approvals: 'Leave approvals',
-      'hr-verification': 'HR verification',
-      calendar: 'Team calendar',
+      calendar: 'Leave calendar',
+      'leave-reports': 'Leave history report',
       'sales-reports': 'Sales reports',
       'debt-collection': 'Debt collection',
-      'hr-module': 'HR module',
       employees: 'Employee directory',
       departments: 'Departments',
       profile: 'Edit profile',
       'dashboard-settings': 'Dashboard settings',
-      'leave-policies': 'Leave policies & settings',
-      'leave-balances': 'Employee leave balances',
-      'leave-management-history': 'Employee leave history',
       admin: 'System administration',
     };
     const pageTitle = pageTitles[page] || 'Dashboard';
@@ -1175,21 +1332,22 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
           <section className="leave-section admin-leave-shortcuts" aria-labelledby="dashboard-leave-management-title">
             <div className="leave-section-heading">
               <div>
-                <p className="leave-kicker">SYSTEM ADMINISTRATION</p>
+                <p className="leave-kicker">LEAVE MANAGEMENT</p>
                 <h2 id="dashboard-leave-management-title">Leave management</h2>
               </div>
             </div>
-            <p>Configure leave entitlements, review employee balances, and inspect leave request history.</p>
-            <div className="dashboard-page-links">
-              <button type="button" className="leave-secondary-button" onClick={() => openPage('leave-policies')}>Leave policies &amp; settings</button>
-              <button type="button" className="leave-secondary-button" onClick={() => openPage('leave-balances')}>Employee leave balances</button>
-              <button type="button" className="leave-secondary-button" onClick={() => openPage('leave-management-history')}>Employee leave history</button>
-            </div>
+            <p>Configure handover requirements and review the two-stage approval workflow.</p>
+            <LeaveWorkflowSettingsPanel
+              settings={adminWorkflowSettings}
+              onChange={setAdminWorkflowSettings}
+              onSave={saveWorkflowSettings}
+            />
           </section>
         )}
 
         {!loading && page === 'dashboard' && (
           <>
+            {isSuperAdmin && <SalesAppointmentReminderSettings />}
             <section className="leave-stat-grid" aria-label="Leave summary">
               <div className="leave-stat-card accent-blue"><span>Available days</span><strong>{availableDays}</strong><small>Across all leave types</small></div>
               <div className="leave-stat-card accent-teal"><span>Days taken</span><strong>{usedDays}</strong><small>This leave year</small></div>
@@ -1199,12 +1357,12 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
               <button type="button" className="leave-secondary-button" onClick={() => openPage('my-leave')}>View my leave</button>
               <button type="button" className="leave-secondary-button" onClick={() => openPage('history')}>View leave history</button>
               {canApprove && <button type="button" className="leave-secondary-button" onClick={() => openPage('approvals')}>Review approvals</button>}
-              {canApprove && <button type="button" className="leave-secondary-button" onClick={() => openPage('calendar')}>Open team calendar</button>}
+              {canApprove && <button type="button" className="leave-secondary-button" onClick={() => openPage('calendar')}>Open leave calendar</button>}
             </div>
           </>
         )}
 
-        {!loading && page === 'apply-leave' && <LeaveApplicationWizard currentUser={currentUser} leaveTypes={overview.types} balances={overview.balances} colleagues={handoverUsers} onClose={() => openPage('dashboard')} onViewRequests={() => openPage('my-leave')} />}
+        {!loading && page === 'apply-leave' && <LeaveApplicationWizard currentUser={currentUser} leaveTypes={overview.types} balances={overview.balances} colleagues={handoverUsers} workflowSettings={adminWorkflowSettings} onClose={() => openPage('dashboard')} onViewRequests={() => openPage('my-leave')} onSubmitted={() => setMessage(null)} />}
 
         {!loading && page === 'my-leave' && (
           <>
@@ -1214,16 +1372,30 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
         )}
 
         {!loading && page === 'history' && <section className="leave-section"><div className="leave-section-heading"><div><p className="leave-kicker">RECORDS</p><h2>Leave history</h2></div></div>{renderLeaveRequests(historyRequests)}</section>}
+        {!loading && page === 'leave-reports' && <LeaveHistoryReport leaveTypes={overview.types} canPermanentlyDelete={isHr || isSuperAdmin || isGeneralManagerUser(currentUser)} />}
 
-        {!loading && page === 'delegations' && <section className="leave-section"><div className="leave-section-heading"><div><p className="leave-kicker">HANDOVER</p><h2>Handover reports assigned to you</h2></div></div>{delegations.length === 0 ? <p className="leave-empty">No handover reports have been assigned to you.</p> : delegations.map((request) => <article className="profile-summary delegate-card" key={request.id}><div><strong>{request.requester_name || 'Employee'} · {leaveTypeName(request)} · {formatDate(request.start_date)} - {formatDate(request.end_date)}</strong><p>{request.handover_statement || 'Briefing pending your confirmation.'}</p><div className="delegate-card-actions"><button type="button" className="leave-secondary-button" onClick={() => openRequestView(request, 'request')}>View request</button><button type="button" className="leave-secondary-button" onClick={() => openRequestView(request, 'report')}>View report</button></div></div>{request.handover_statement ? <HandoverReportForm requestId={request.id} readOnly /> : <HandoverAcceptance requestId={request.id} onComplete={loadData} />}</article>)}</section>}
+        {!loading && page === 'delegations' && <section className="leave-section"><div className="leave-section-heading"><div><p className="leave-kicker">HANDOVER</p><h2>Handover reports assigned to you</h2></div></div>{delegations.length === 0 ? <p className="leave-empty">No handover reports have been assigned to you.</p> : delegations.map((request) => <article className="profile-summary delegate-card" key={request.id}><div><strong>{request.requester_name || 'Employee'} · {leaveTypeName(request)} · {formatDate(request.start_date)} - {formatDate(request.end_date)}</strong><p>{request.handover_statement || 'Briefing pending your confirmation.'}</p><div className="delegate-card-actions"><button type="button" className="leave-secondary-button" onClick={() => openRequestView(request, 'request')}>View request</button><button type="button" className="leave-secondary-button" onClick={() => openRequestView(request, 'report')}>View report</button></div></div><HandoverResponse request={request} onComplete={loadData} /></article>)}</section>}
 
-        {!loading && ['approvals', 'hr-verification'].includes(page) && <section className="leave-section"><div className="leave-section-heading"><div><p className="leave-kicker">TEAM WORKFLOW</p><h2>{pageTitle}</h2></div><span className="section-meta">{pendingRequests.length} pending</span></div><div className="approval-card-list">{pendingRequests.length === 0 ? <p className="leave-empty">No submitted leave requests are currently assigned to this approval queue.</p> : pendingRequests.map((request) => { const gate = request.handover_gate || {}; const handoverReady = !gate.required || (gate.assigned && gate.accepted && (!gate.report_required || gate.report_submitted)); return <ApprovalRequestCard key={`page-approval-${request.id}`} request={request} leaveType={request.type_name} formatDate={formatDate} workflowLabel={workflowLabel} workflowStatusClass={workflowStatusClass} handoverReady={handoverReady} canVerify={(isHr || isSuperAdmin) && request.workflow_state === 'hr_verification'} waitingForDelegate={false} waitingForManager={false} onView={openRequestView}  onDecide={decideRequest} onChase={chaseDelegate} onVerify={verifyRequest} />; })}</div></section>}
+        {!loading && ['approvals', ''].includes(page) && <section className="leave-section"><div className="leave-section-heading"><div><p className="leave-kicker">TEAM WORKFLOW</p><h2>{pageTitle}</h2></div><span className="section-meta">{pendingRequests.length} pending</span></div><div className="approval-card-list">{pendingRequests.length === 0 ? <p className="leave-empty">No submitted leave requests are currently assigned to this approval queue.</p> : pendingRequests.map((request) => { const gate = request.handover_gate || {}; const handoverReady = !gate.required || (gate.assigned && gate.accepted && (!gate.report_required || gate.report_submitted)); return <ApprovalRequestCard key={`page-approval-${request.id}`} request={request} leaveType={request.type_name} formatDate={formatDate} workflowLabel={workflowLabel} workflowStatusClass={workflowStatusClass} handoverReady={handoverReady} canVerify={(isHr || isSuperAdmin) && request.workflow_state === 'manager_verification'} waitingForDelegate={false} waitingForManager={false} onView={openRequestView}  onDecide={decideRequest} onChase={chaseDelegate} onVerify={verifyRequest} />; })}</div></section>}
+        {!loading && page === 'approvals' && canManageLeaveSettings && (
+          <LeaveWorkflowSettingsPanel
+            settings={adminWorkflowSettings}
+            onChange={setAdminWorkflowSettings}
+            onSave={saveWorkflowSettings}
+          />
+        )}
+        {!loading && page === 'leave-settings' && canManageLeaveSettings && (
+          <LeaveWorkflowSettingsPanel
+            settings={adminWorkflowSettings}
+            onChange={setAdminWorkflowSettings}
+            onSave={saveWorkflowSettings}
+          />
+        )}
 
         {!loading && page === 'calendar' && <TeamCalendarSection calendarDate={calendarDate} calendarDays={calendarDays} calendarOffset={calendarOffset} calendarRequestsForDay={calendarRequestsForDay} selectedCalendarDate={selectedCalendarDate} setSelectedCalendarDate={setSelectedCalendarDate} selectedCalendarEvents={selectedCalendarEvents} setCalendarMonth={setCalendarMonth} openRequestView={openRequestView} leaveTypeName={leaveTypeName} formatDate={formatDate} workflowLabel={workflowLabel} currentUser={currentUser} />}
 
-        {!loading && page === 'sales-reports' && canAccessSalesReports && <SalesReportsPage reports={salesReports} canEdit={canEditOperations && !canViewEmployeePerformance} canAddClient={isSalesEmployee && !canViewEmployeePerformance} canManageAgentRecords={isSalesEmployee || canEditOperations || isSuperAdmin} canViewEmployeePerformance={canViewEmployeePerformance || isSuperAdmin} isFieldAgent={organizationalRole === 'field_agent' && isSalesEmployee} onSubmitted={(report) => setSalesReports((current) => [report, ...current])} />}
+        {!loading && page === 'sales-reports' && canAccessSalesReports && <SalesReportsPage reports={salesReports} canEdit={canEditOperations && !canViewEmployeePerformance} canAddClient={isSalesEmployee && !canViewEmployeePerformance} canManageAgentRecords={isSalesEmployee || canEditOperations || isSuperAdmin} canViewEmployeePerformance={canViewEmployeePerformance || isSuperAdmin} canApproveAppointments={canApproveSalesAppointments} isSystemAdmin={isSuperAdmin} />}
         {!loading && page === 'debt-collection' && canAccessDebtCollection && <DebtCollectionPage />}
-        {!loading && page === 'hr-module' && <HrModulePanel employees={adminUsers} departments={adminDepartments} isSuperAdmin={isSuperAdmin} onRefresh={loadSuperAdminData} />}
         {!loading && page === 'employees' && <ManagedUsersPanel users={adminUsers} departments={adminDepartments} currentUser={currentUser} isSuperAdmin={isSuperAdmin} canCreateEmployee={isHr || isSuperAdmin || ['general_manager', 'department_manager', 'team_leader'].includes(currentUser.active_assignment?.organizational_role)} onRefresh={loadSuperAdminData} onMessage={(text, type = 'success') => setMessage({ type, text })} />}
 
         {!loading && page === 'departments' && (
@@ -1286,6 +1458,7 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
 
         {!loading && page === 'dashboard-settings' && (
           <>
+            {isSuperAdmin && <SalesAppointmentReminderSettings />}
             <section className="admin-card dashboard-feature-settings" aria-label="Dashboard feature settings">
               <div className="leave-section-heading">
                 <div><p className="leave-kicker">SYSTEM SETTINGS</p><h2>Dashboard feature access</h2></div>
@@ -1322,6 +1495,7 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
             <div className="leave-stat-card accent-teal"><span>Active users</span><strong>{adminHealth.active_users || 0}</strong></div>
             <div className="leave-stat-card accent-amber"><span>Pending users</span><strong>{adminHealth.pending_users || 0}</strong></div>
           </section>
+          {isSuperAdmin && <SalesAppointmentReminderSettings />}
           {isSuperAdmin && <section className="admin-card system-test-data-panel" aria-labelledby="system-test-data-title">
             <div className="leave-section-heading">
               <div><p className="leave-kicker">DEVELOPMENT TOOLS</p><h2 id="system-test-data-title">System test data</h2></div>
@@ -1461,7 +1635,80 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
           </section>
         )}
         {requestView && <section className="leave-section"><h2>Leave request #{requestView.request.id}</h2><p>{requestView.request.requester_name || currentUser.name} · {leaveTypeName(requestView.request)} · {formatDate(requestView.request.start_date)} - {formatDate(requestView.request.end_date)}</p><p>{requestView.request.reason || requestView.request.handover_statement || 'Request details'}</p><button type="button" className="leave-secondary-button" onClick={() => setRequestView(null)}>Close details</button></section>}
-        {decisionDialog && <section className="leave-section"><h2>Complete approval</h2><p>Decision: {decisionDialog.decision}</p><label>Comment<textarea value={decisionComment} onChange={(event) => setDecisionComment(event.target.value)} /></label><label>Supervisor signature<input value={decisionSignature} onChange={(event) => setDecisionSignature(event.target.value)} /></label><div className="leave-modal-actions"><button type="button" className="leave-secondary-button" onClick={() => setDecisionDialog(null)}>Cancel</button><button type="button" className="leave-primary-button" onClick={submitDecision}>Confirm</button></div></section>}
+        {decisionDialog?.request && (
+          <div
+            className="leave-modal-backdrop decision-backdrop"
+            role="presentation"
+            onMouseDown={(event) => {
+              if (event.target === event.currentTarget) setDecisionDialog(null);
+            }}
+          >
+            <div
+              className={`leave-modal decision-modal decision-${decisionDialog.decision}`}
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="decision-title"
+            >
+              <div className="decision-modal-icon" aria-hidden="true">
+                {decisionDialog.decision === 'approve' ? '✓' : decisionDialog.decision === 'reject' ? '!' : '…'}
+              </div>
+              <div className="leave-modal-heading">
+                <div>
+                  <p className="leave-kicker">WORKFLOW DECISION</p>
+                  <h2 id="decision-title">
+                    {decisionDialog.decision === 'approve'
+                      ? 'Approve leave request?'
+                      : decisionDialog.decision === 'reject'
+                        ? 'Reject leave request?'
+                        : 'Defer leave request?'}
+                  </h2>
+                </div>
+                <button className="leave-close" type="button" onClick={() => setDecisionDialog(null)} aria-label="Close decision dialog">×</button>
+              </div>
+              <div className="decision-request-summary">
+                <strong>{decisionDialog.request.requester_name || 'Employee'}</strong>
+                <span>
+                  {leaveTypeName(decisionDialog.request)} · {formatDate(decisionDialog.request.start_date)} - {formatDate(decisionDialog.request.end_date)} · {decisionDialog.request.days_requested} days
+                </span>
+              </div>
+              <p className="decision-message">
+                {decisionDialog.decision === 'approve'
+                  ? 'This request has completed its handover checks and will move to the next workflow stage.'
+                  : decisionDialog.decision === 'reject'
+                    ? 'The employee will be notified that this leave request was not approved.'
+                    : 'The request will remain pending and can be reviewed again later.'}
+              </p>
+              <fieldset className="leave-fieldset">
+                <legend>Immediate Supervisor</legend>
+                <div className="leave-form-row">
+                  <label>Name<input value={currentUser?.full_name || currentUser?.name || ''} readOnly /></label>
+                  <label>Signature<input value={decisionSignature} onChange={(event) => setDecisionSignature(event.target.value)} required /></label>
+                  <label>Date<input type="date" value={new Date().toISOString().slice(0, 10)} readOnly /></label>
+                </div>
+              </fieldset>
+              <label className="decision-comment-label">
+                {decisionDialog.decision === 'approve' ? 'Comment (optional)' : 'Reason (minimum 10 characters)'}
+                <textarea
+                  value={decisionComment}
+                  onChange={(event) => setDecisionComment(event.target.value)}
+                  placeholder={decisionDialog.decision === 'approve' ? 'Add a note for the employee' : 'Explain the decision clearly'}
+                  rows="4"
+                  autoFocus
+                />
+              </label>
+              <div className="decision-modal-actions">
+                <button type="button" className="leave-secondary-button" onClick={() => setDecisionDialog(null)}>Cancel</button>
+                <button
+                  type="button"
+                  className={decisionDialog.decision === 'reject' ? 'leave-danger-button' : decisionDialog.decision === 'defer' ? 'leave-secondary-button' : 'leave-primary-button'}
+                  onClick={submitDecision}
+                >
+                  {decisionDialog.decision === 'approve' ? 'Approve request' : decisionDialog.decision === 'reject' ? 'Reject request' : 'Defer request'}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </main>
     );
   }
@@ -1495,7 +1742,7 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
           <section className="super-admin-panel" id="dashboard" aria-label="System administration">
             <section className="admin-card" id="pending-leave-approvals">
               <div className="leave-section-heading"><div><p className="leave-kicker">LEAVE WORKFLOW</p><h3>Pending Leave Approvals</h3><p className="leave-muted">Review every pending leave request across the organization.</p></div><span className="section-meta">{pendingRequests.length} pending</span></div>
-              <div className="approval-card-list">{pendingRequests.length === 0 ? <p className="leave-empty">No pending leave approvals.</p> : pendingRequests.map((request) => { const gate = request.handover_gate || {}; const handoverReady = !gate.required || (gate.assigned && gate.accepted && (!gate.report_required || gate.report_submitted)); return <ApprovalRequestCard key={`super-pending-${request.id}`} request={request} leaveType={request.type_name} formatDate={formatDate} workflowLabel={workflowLabel} workflowStatusClass={workflowStatusClass} handoverReady={handoverReady} canVerify={request.workflow_state === 'hr_verification'} waitingForDelegate={false} waitingForManager={false} onView={openRequestView}  onDecide={decideRequest} onChase={chaseDelegate} onVerify={verifyRequest} />; })}</div>
+              <div className="approval-card-list">{pendingRequests.length === 0 ? <p className="leave-empty">No pending leave approvals.</p> : pendingRequests.map((request) => { const gate = request.handover_gate || {}; const handoverReady = !gate.required || (gate.assigned && gate.accepted && (!gate.report_required || gate.report_submitted)); return <ApprovalRequestCard key={`super-pending-${request.id}`} request={request} leaveType={request.type_name} formatDate={formatDate} workflowLabel={workflowLabel} workflowStatusClass={workflowStatusClass} handoverReady={handoverReady} canVerify={request.workflow_state === 'manager_verification'} waitingForDelegate={false} waitingForManager={false} onView={openRequestView}  onDecide={decideRequest} onChase={chaseDelegate} onVerify={verifyRequest} />; })}</div>
             </section>
 
             <div className="admin-grid">
@@ -1504,7 +1751,7 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
                 <form onSubmit={createAdminUser} className="admin-form">
                   <div className="leave-form-row">
                     <label>Full name<input value={adminForm.full_name} onChange={(event) => setAdminForm({ ...adminForm, full_name: event.target.value })} required /></label>
-                    <label>Role<select value={adminForm.role} onChange={(event) => setAdminForm({ ...adminForm, role: event.target.value })}><option value="employee">Employee</option><option value="manager">Manager</option><option value="hr_admin">HR Admin</option><option value="system_admin">System Admin</option></select></label>
+                    <label>Role<select value={adminForm.role} onChange={(event) => setAdminForm({ ...adminForm, role: event.target.value })}><option value="employee">Employee</option><option value="manager">Manager</option><option value="system_admin">System Administrator</option></select></label>
                   </div>
                   <div className="leave-form-row">
                     <label>Official email<input type="email" autoComplete="email" value={adminForm.email} onChange={(event) => setAdminForm({ ...adminForm, email: event.target.value })} required /></label>
@@ -1543,9 +1790,7 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
                   {['field_agent', 'team_leader', 'department_manager'].includes(adminForm.organizational_role) && <div className="leave-form-row">
                     <label>Department role<select value={adminForm.department_role} onChange={(event) => setAdminForm({ ...adminForm, department_role: event.target.value })} required>
                       <option value="">Select department access</option>
-                      {departmentRoleFor(adminForm.department) === 'sales' && <option value="sales">Sales and Marketing</option>}
-                      {departmentRoleFor(adminForm.department) === 'debt_collection' && <option value="debt_collection">Debt Collection</option>}
-                      {departmentRoleFor(adminForm.department) === 'customer_care' && <option value="customer_care">Customer Care</option>}
+                      <option value={departmentRoleFor(adminForm.department)}>{departmentRoleLabels[departmentRoleFor(adminForm.department)]}</option>
                     </select></label>
                   </div>}
                   <div className="leave-form-row">
@@ -1555,7 +1800,7 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
                   
                   <div className="leave-modal-actions"><button type="submit" className="leave-primary-button">Create user</button></div>
                 </form>
-                {editingAdminUserId && <div className="leave-modal-backdrop employee-edit-backdrop" role="presentation"><div className="leave-modal employee-edit-modal" role="dialog" aria-modal="true" aria-labelledby="admin-user-edit-title"><div className="leave-modal-heading"><div><p className="leave-kicker">AUTHORITY</p><h2 id="admin-user-edit-title">Edit user profile</h2><p className="employee-edit-subtitle">Update {adminUsers.find((user) => user.id === editingAdminUserId)?.full_name || 'this user'}'s details and access.</p></div><button type="button" className="leave-close" onClick={() => setEditingAdminUserId(null)} aria-label="Close user editor">×</button></div><form onSubmit={saveAdminUser} className="admin-form admin-edit-form"><div className="employee-edit-section"><h3>Profile details</h3><div className="leave-form-row"><label>Full name<input value={adminUserForm.full_name} onChange={(event) => setAdminUserForm({ ...adminUserForm, full_name: event.target.value })} required /></label><label>Official email<input type="email" autoComplete="email" value={adminUserForm.email} onChange={(event) => setAdminUserForm({ ...adminUserForm, email: event.target.value })} required /></label></div><div className="leave-form-row"><label>Phone<input autoComplete="tel" value={adminUserForm.phone_number} onChange={(event) => setAdminUserForm({ ...adminUserForm, phone_number: event.target.value })} required /></label><label>Department<select value={adminUserForm.department} onChange={(event) => setAdminUserForm({ ...adminUserForm, department: event.target.value })} required><option value="">Select department</option>{adminUserForm.department && !adminDepartments.some((department) => department.name === adminUserForm.department) && <option value={adminUserForm.department}>{adminUserForm.department}</option>}{adminDepartments.map((department) => <option value={department.name} key={department.id}>{department.name}</option>)}</select></label></div><div className="leave-form-row"><label>Job title<input value={adminUserForm.job_position_title} onChange={(event) => setAdminUserForm({ ...adminUserForm, job_position_title: event.target.value })} /></label><label>Employer<input value={adminUserForm.employer} onChange={(event) => setAdminUserForm({ ...adminUserForm, employer: event.target.value })} /></label></div></div>{isSuperAdmin && editingAdminUserId !== currentUser.id && <div className="employee-edit-section"><h3>Account status</h3><label>Status<select value={adminUserForm.status} onChange={(event) => setAdminUserForm({ ...adminUserForm, status: event.target.value })}><option value="pending">Pending approval</option><option value="active">Activate</option><option value="deactivated">Deactivate</option><option value="archived">Archive</option></select></label><button type="button" className="leave-secondary-button" onClick={() => updateAdminUserStatus(editingAdminUserId, adminUserForm.status)}>Update status</button></div>}{isSuperAdmin && <div className="employee-edit-section"><h3>Access level</h3><label>Role<select value={adminUserForm.role} onChange={(event) => setAdminUserForm({ ...adminUserForm, role: event.target.value })}><option value="employee">Employee</option><option value="manager">Manager</option><option value="hr_admin">HR Admin</option><option value="system_admin">System Admin</option></select></label><p className="employee-edit-note">Role changes affect dashboard access and approval permissions.</p></div>}<div className="leave-modal-actions"><button type="button" className="leave-secondary-button action-reset" onClick={() => setEditingAdminUserId(null)}>Cancel</button><button type="submit" className="leave-primary-button">Save changes</button></div></form></div></div>}
+                {editingAdminUserId && <div className="leave-modal-backdrop employee-edit-backdrop" role="presentation"><div className="leave-modal employee-edit-modal" role="dialog" aria-modal="true" aria-labelledby="admin-user-edit-title"><div className="leave-modal-heading"><div><p className="leave-kicker">AUTHORITY</p><h2 id="admin-user-edit-title">Edit user profile</h2><p className="employee-edit-subtitle">Update {adminUsers.find((user) => user.id === editingAdminUserId)?.full_name || 'this user'}'s details and access.</p></div><button type="button" className="leave-close" onClick={() => setEditingAdminUserId(null)} aria-label="Close user editor">×</button></div><form onSubmit={saveAdminUser} className="admin-form admin-edit-form"><div className="employee-edit-section"><h3>Profile details</h3><div className="leave-form-row"><label>Full name<input value={adminUserForm.full_name} onChange={(event) => setAdminUserForm({ ...adminUserForm, full_name: event.target.value })} required /></label><label>Official email<input type="email" autoComplete="email" value={adminUserForm.email} onChange={(event) => setAdminUserForm({ ...adminUserForm, email: event.target.value })} required /></label></div><div className="leave-form-row"><label>Phone<input autoComplete="tel" value={adminUserForm.phone_number} onChange={(event) => setAdminUserForm({ ...adminUserForm, phone_number: event.target.value })} required /></label><label>Department<select value={adminUserForm.department} onChange={(event) => setAdminUserForm({ ...adminUserForm, department: event.target.value })} required><option value="">Select department</option>{adminUserForm.department && !adminDepartments.some((department) => department.name === adminUserForm.department) && <option value={adminUserForm.department}>{adminUserForm.department}</option>}{adminDepartments.map((department) => <option value={department.name} key={department.id}>{department.name}</option>)}</select></label></div><div className="leave-form-row"><label>Job title<input value={adminUserForm.job_position_title} onChange={(event) => setAdminUserForm({ ...adminUserForm, job_position_title: event.target.value })} /></label><label>Employer<input value={adminUserForm.employer} onChange={(event) => setAdminUserForm({ ...adminUserForm, employer: event.target.value })} /></label></div></div>{isSuperAdmin && editingAdminUserId !== currentUser.id && <div className="employee-edit-section"><h3>Account status</h3><label>Status<select value={adminUserForm.status} onChange={(event) => setAdminUserForm({ ...adminUserForm, status: event.target.value })}><option value="pending">Pending approval</option><option value="active">Activate</option><option value="deactivated">Deactivate</option><option value="archived">Archive</option></select></label><button type="button" className="leave-secondary-button" onClick={() => updateAdminUserStatus(editingAdminUserId, adminUserForm.status)}>Update status</button></div>}{isSuperAdmin && <div className="employee-edit-section"><h3>Access level</h3><label>Role<select value={adminUserForm.role} onChange={(event) => setAdminUserForm({ ...adminUserForm, role: event.target.value })}><option value="employee">Employee</option><option value="manager">Manager</option><option value="system_admin">System Administrator</option></select></label><p className="employee-edit-note">Role changes affect dashboard access and approval permissions.</p></div>}<div className="leave-modal-actions"><button type="button" className="leave-secondary-button action-reset" onClick={() => setEditingAdminUserId(null)}>Cancel</button><button type="submit" className="leave-primary-button">Save changes</button></div></form></div></div>}
               </div>
 
               <div className="admin-card" id="departments">
@@ -1606,19 +1851,11 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
                 </div>
               </div>
 
-              <div className="admin-card" id="workflow-settings">
-                <h3>Workflow settings</h3>
-                <form onSubmit={saveWorkflowSettings} className="admin-form">
-                  <div className="leave-form-row">
-                    <label>Handover threshold (days)<input type="number" min="1" value={adminWorkflowSettings.handover_threshold_days} onChange={(event) => setAdminWorkflowSettings({ ...adminWorkflowSettings, handover_threshold_days: Number(event.target.value) || 2 })} /></label>
-                    <label>Handover report threshold (days)<input type="number" min="1" value={adminWorkflowSettings.handover_report_threshold_days} onChange={(event) => setAdminWorkflowSettings({ ...adminWorkflowSettings, handover_report_threshold_days: Number(event.target.value) || 3 })} /></label>
-                  </div>
-                  <label>Approval routing<select value={adminWorkflowSettings.approval_routing} onChange={(event) => setAdminWorkflowSettings({ ...adminWorkflowSettings, approval_routing: event.target.value })}><option value="manager_then_hr">Manager then HR</option><option value="hr_only">HR only</option></select></label>
-                  <label className="checkbox-row"><input type="checkbox" checked={adminWorkflowSettings.hr_verification_required} onChange={(event) => setAdminWorkflowSettings({ ...adminWorkflowSettings, hr_verification_required: event.target.checked })} /> HR verification required</label>
-                  <label className="checkbox-row"><input type="checkbox" checked={adminWorkflowSettings.require_delegate_for_extended_leave} onChange={(event) => setAdminWorkflowSettings({ ...adminWorkflowSettings, require_delegate_for_extended_leave: event.target.checked })} /> Require delegate for extended leave</label>
-                  <div className="leave-modal-actions"><button type="submit" className="leave-primary-button">Save workflow</button></div>
-                </form>
-              </div>
+              <LeaveWorkflowSettingsPanel
+                settings={adminWorkflowSettings}
+                onChange={setAdminWorkflowSettings}
+                onSave={saveWorkflowSettings}
+              />
 
               <div className="admin-card" id="security-events">
                 <h3>Security events</h3>
@@ -1644,12 +1881,13 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
                 </ul>
               </div>
             </div>
-            {canAccessSalesReports && <SalesReportsPage reports={salesReports} canEdit={canEditOperations && !canViewEmployeePerformance} canAddClient={isSalesEmployee && !canViewEmployeePerformance} canManageAgentRecords={isSalesEmployee || canEditOperations || isSuperAdmin} canViewEmployeePerformance={canViewEmployeePerformance || isSuperAdmin} isFieldAgent={organizationalRole === 'field_agent' && isSalesEmployee} onSubmitted={(report) => setSalesReports((current) => [report, ...current])} />}
+            {canAccessSalesReports && <SalesReportsPage reports={salesReports} canEdit={canEditOperations && !canViewEmployeePerformance} canAddClient={isSalesEmployee && !canViewEmployeePerformance} canManageAgentRecords={isSalesEmployee || canEditOperations || isSuperAdmin} canViewEmployeePerformance={canViewEmployeePerformance || isSuperAdmin} canApproveAppointments={canApproveSalesAppointments} isSystemAdmin={isSuperAdmin} isFieldAgent={organizationalRole === 'field_agent' && isSalesEmployee} onSubmitted={(report) => setSalesReports((current) => [report, ...current])} />}
         {canAccessDebtCollection && activeSection === 'debt-collection' && <DebtCollectionPage />}
           </section>
         )}
 
-        {(isSuperAdmin || role === 'system_admin') && (
+        {(isSuperAdmin || role === 'system_admin') && <>
+          <SalesAppointmentReminderSettings />
           <section className="admin-card dashboard-feature-settings" id="dashboard-feature-access" aria-label="Dashboard feature settings">
             <div className="leave-section-heading">
               <div><p className="leave-kicker">SYSTEM SETTINGS</p><h2>Dashboard feature access</h2></div>
@@ -1684,13 +1922,11 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
               ))}
             </div>
           </section>
-        )}
+        </>}
 
         {canApprove && <ManagedUsersPanel users={adminUsers} departments={adminDepartments} currentUser={currentUser} isSuperAdmin={isSuperAdmin} canCreateEmployee={currentUser.role === 'manager' || ['general_manager', 'department_manager', 'team_leader'].includes(currentUser.active_assignment?.organizational_role)} focusCreate={activeSection === 'create-employee'} onRefresh={loadSuperAdminData} onMessage={(text, type = 'success') => setMessage({ type, text })} />}
-        {false && isHr && <HrOperationsPanel leaveTypes={adminLeaveTypes} departments={adminDepartments} audit={adminAudit} />}
-        {false && isHr && <HrModulePanel employees={adminUsers} departments={adminDepartments} isSuperAdmin={isSuperAdmin} onRefresh={loadSuperAdminData} />}
 
-        {!isSuperAdmin && (activeSection === 'sales-reports' && canAccessSalesReports ? <SalesReportsPage reports={salesReports} canEdit={canEditOperations && !canViewEmployeePerformance} canAddClient={isSalesEmployee && !canViewEmployeePerformance} canManageAgentRecords={isSalesEmployee || canEditOperations || isSuperAdmin} canViewEmployeePerformance={canViewEmployeePerformance} isFieldAgent={organizationalRole === 'field_agent' && isSalesEmployee} onSubmitted={(report) => setSalesReports((current) => [report, ...current])} /> : activeSection === 'debt-collection' && canAccessDebtCollection ? <DebtCollectionPage /> : (loading ? <div className="leave-loading">Loading your leave information...</div> : (
+        {!isSuperAdmin && (activeSection === 'sales-reports' && canAccessSalesReports ? <SalesReportsPage reports={salesReports} canEdit={canEditOperations && !canViewEmployeePerformance} canAddClient={isSalesEmployee && !canViewEmployeePerformance} canManageAgentRecords={isSalesEmployee || canEditOperations || isSuperAdmin} canViewEmployeePerformance={canViewEmployeePerformance} canApproveAppointments={canApproveSalesAppointments} /> : activeSection === 'debt-collection' && canAccessDebtCollection ? <DebtCollectionPage /> : (loading ? <div className="leave-loading">Loading your leave information...</div> : (
           <>
             <section className="leave-stat-grid" id="overview" aria-label="Leave summary">
               <div className="leave-stat-card accent-blue"><span>Available days</span><strong>{availableDays}</strong><small>Across all leave types</small></div>
@@ -1704,14 +1940,12 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
 
             {canApprove && <>
               <section className="leave-section admin-feature-section" id="team-calendar">
-                <div className="leave-section-heading"><div><p className="leave-kicker">TEAM PLANNING</p><h2>Team calendar</h2></div><div className="calendar-controls"><button type="button" className="leave-secondary-button" onClick={() => setCalendarMonth(new Date(calendarDate.getFullYear(), calendarDate.getMonth() - 1, 1))} aria-label="Previous month">←</button><span className="section-meta">{calendarDate.toLocaleString(undefined, { month: 'long', year: 'numeric' })}</span><button type="button" className="leave-secondary-button" onClick={() => setCalendarMonth(new Date(calendarDate.getFullYear(), calendarDate.getMonth() + 1, 1))} aria-label="Next month">→</button><button type="button" className="leave-text-button" onClick={() => setCalendarMonth(new Date(new Date().getFullYear(), new Date().getMonth(), 1))}>Today</button></div></div>
-                <div className="calendar-grid">{['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((day) => <strong key={day}>{day}</strong>)}{Array.from({ length: calendarOffset }).map((_, index) => <span className="calendar-empty" key={`offset-${index}`} />)}{calendarDays.map((day) => { const events = calendarRequestsForDay(day); const selected = selectedCalendarDate === day; return <button type="button" className={`calendar-day ${events.length ? 'has-events' : ''} ${selected ? 'is-selected' : ''}`} key={day} onClick={() => setSelectedCalendarDate(selected ? null : day)}><span>{day}</span>{events.slice(0, 2).map((event) => <small key={event.id}>{event.requester_name || currentUser.name} · {event.department_name || 'Unassigned'} · {leaveTypeName(event)}</small>)}{events.length > 2 && <em>+{events.length - 2} more</em>}</button>; })}</div>
-                {selectedCalendarDate && <div className="calendar-selection"><strong>{calendarDate.toLocaleString(undefined, { month: 'long' })} {selectedCalendarDate}</strong>{selectedCalendarEvents.length === 0 ? <span>No leave scheduled.</span> : selectedCalendarEvents.map((event) => <button type="button" className="calendar-event-detail" key={event.id} onClick={() => openRequestView(event, 'request')}><span>{event.requester_name || currentUser.name}</span><small>{event.department_name || 'Unassigned'} · {leaveTypeName(event)} · {formatDate(event.start_date)} - {formatDate(event.end_date)} · {workflowLabel(event)}</small></button>)}</div>}
+                <TeamCalendarSection calendarDate={calendarDate} calendarDays={calendarDays} calendarOffset={calendarOffset} calendarRequestsForDay={calendarRequestsForDay} selectedCalendarDate={selectedCalendarDate} setSelectedCalendarDate={setSelectedCalendarDate} selectedCalendarEvents={selectedCalendarEvents} setCalendarMonth={setCalendarMonth} openRequestView={openRequestView} leaveTypeName={leaveTypeName} formatDate={formatDate} workflowLabel={workflowLabel} currentUser={currentUser} />
               </section>
               <section className="leave-section admin-feature-section" id="reports">
                 <div className="leave-section-heading"><div><p className="leave-kicker">OPERATIONS INSIGHT</p><h2>Leave reports</h2><p className="leave-muted">Filter, inspect, and export leave activity.</p></div><div className="report-actions"><button type="button" className="leave-secondary-button action-export" onClick={exportReport}>Export CSV</button></div></div>
                 <div className="report-card-grid"><div className="report-card"><span>Matching requests</span><strong>{reportFilteredRequests.length}</strong></div><div className="report-card"><span>Approved</span><strong>{reportApproved}</strong></div><div className="report-card"><span>Rejected</span><strong>{reportRejected}</strong></div><div className="report-card"><span>Days requested</span><strong>{reportFilteredRequests.reduce((sum, request) => sum + Number(request.days_requested || 0), 0)}</strong></div></div>
-                <div className="report-filter-bar"><label>From<input type="date" value={reportFilters.from} onChange={(event) => setReportFilters({ ...reportFilters, from: event.target.value })} /></label><label>To<input type="date" value={reportFilters.to} onChange={(event) => setReportFilters({ ...reportFilters, to: event.target.value })} /></label><label>Employee<input placeholder="Search name" value={reportFilters.user} onChange={(event) => setReportFilters({ ...reportFilters, user: event.target.value })} /></label><label>Status<select value={reportFilters.status} onChange={(event) => setReportFilters({ ...reportFilters, status: event.target.value })}><option value="">All statuses</option><option value="handover_pending">Waiting for delegate</option><option value="team_leader_pending">Waiting for Team Leader</option><option value="department_manager_pending">Waiting for Department Manager</option><option value="general_manager_pending">Waiting for General Manager</option><option value="hr_verification">Waiting for HR</option><option value="approved">Approved</option><option value="completed">Completed</option><option value="rejected">Rejected</option><option value="deferred">Deferred</option></select></label><label>Leave type<select value={reportFilters.leaveType} onChange={(event) => setReportFilters({ ...reportFilters, leaveType: event.target.value })}><option value="">All leave types</option>{overview.types.map((type) => <option value={type.id} key={type.id}>{type.name}</option>)}</select></label><label>Region<input placeholder="City or country" value={reportFilters.region} onChange={(event) => setReportFilters({ ...reportFilters, region: event.target.value })} /></label><button type="button" className="leave-text-button" onClick={() => setReportFilters({ from: '', to: '', user: '', status: '', leaveType: '', region: '' })}>Clear</button></div>
+                <div className="report-filter-bar"><label>From<input type="date" value={reportFilters.from} onChange={(event) => setReportFilters({ ...reportFilters, from: event.target.value })} /></label><label>To<input type="date" value={reportFilters.to} onChange={(event) => setReportFilters({ ...reportFilters, to: event.target.value })} /></label><label>Employee<input placeholder="Search name" value={reportFilters.user} onChange={(event) => setReportFilters({ ...reportFilters, user: event.target.value })} /></label><label>Status<select value={reportFilters.status} onChange={(event) => setReportFilters({ ...reportFilters, status: event.target.value })}><option value="">All statuses</option><option value="handover_pending">Waiting for delegate</option><option value="team_leader_pending">Waiting for Team Leader</option><option value="department_manager_pending">Waiting for Department Manager</option><option value="general_manager_pending">Waiting for General Manager</option><option value="manager_verification">Waiting for Administration</option><option value="approved">Approved</option><option value="completed">Completed</option><option value="rejected">Rejected</option><option value="deferred">Deferred</option></select></label><label>Leave type<select value={reportFilters.leaveType} onChange={(event) => setReportFilters({ ...reportFilters, leaveType: event.target.value })}><option value="">All leave types</option>{overview.types.map((type) => <option value={type.id} key={type.id}>{type.name}</option>)}</select></label><label>Region<input placeholder="City or country" value={reportFilters.region} onChange={(event) => setReportFilters({ ...reportFilters, region: event.target.value })} /></label><button type="button" className="leave-text-button" onClick={() => setReportFilters({ from: '', to: '', user: '', status: '', leaveType: '', region: '' })}>Clear</button></div>
                 <div className="report-view-tabs"><button type="button" className={reportMode === 'summary' ? 'is-active' : ''} onClick={() => setReportMode('summary')}>By leave type</button><button type="button" className={reportMode === 'details' ? 'is-active' : ''} onClick={() => setReportMode('details')}>Request details</button></div>
                 <div className="leave-table-wrap compact-table"><table className="leave-table"><thead><tr>{reportMode === 'summary' ? <><th>Leave type</th><th>Requests</th><th>Days requested</th></> : <><th>Employee</th><th>Department</th><th>Leave type</th><th>Dates</th><th>Region</th><th>Status</th></>}</tr></thead><tbody>{reportMode === 'summary' ? overview.types.map((type) => { const requests = reportFilteredRequests.filter((request) => request.leave_type_id === type.id); return <tr key={type.id}><td>{type.name}</td><td>{requests.length}</td><td>{requests.reduce((sum, request) => sum + Number(request.days_requested || 0), 0)}</td></tr>; }) : reportFilteredRequests.map((request) => <tr key={`report-${request.id}`}><td>{request.requester_name || request.user_name || 'Employee'}</td><td>{request.department_name || 'Unassigned'}</td><td>{leaveTypeName(request)}</td><td>{formatDate(request.start_date)} - {formatDate(request.end_date)}</td><td>{[request.city, request.country].filter(Boolean).join(', ') || '-'}</td><td><span className={workflowStatusClass(request)}>{workflowLabel(request)}</span></td></tr>)}</tbody></table></div>
               </section>
@@ -1741,6 +1975,17 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
               <div className="leave-table-wrap">
                 {overview.requests.length === 0 ? <p className="leave-empty">You have not submitted any leave requests.</p> : <table className="leave-table"><thead><tr><th>Department</th><th>Leave type</th><th>Dates</th><th>Days</th><th>Status</th><th>Actions</th></tr></thead><tbody>{overview.requests.map((request) => {  return <tr key={request.id}><td>{request.department_name || 'Unassigned'}</td><td>{request.type_name || request.leave_type_name || leaveTypeName(request)}</td><td>{formatDate(request.start_date)} - {formatDate(request.end_date)}</td><td>{request.days_requested}</td><td><span className={workflowStatusClass(request)}>{workflowLabel(request)}</span></td><td>{request.status === 'pending' && <button type="button" className="leave-text-button" onClick={() => cancelRequest(request.id)}>Cancel</button>}{Number(request.days_requested) > 2 && <button type="button" className="leave-text-button" onClick={() => setOpenHandoverId(openHandoverId === request.id ? null : request.id)}>{openHandoverId === request.id ? 'Hide handover' : 'Handover report'}</button>}</td></tr>; })}</tbody></table>}
               </div>
+              {overview.requests.filter((request) => request.workflow_state === 'HANDOVER_REJECTED').map((request) => (
+                <HandoverRenomination
+                  key={`renominate-${request.id}`}
+                  request={request}
+                  colleagues={handoverUsers.filter((colleague) => (
+                    String(colleague.id) !== String(currentUser.id)
+                    && String(colleague.id) !== String(request.handover_user_id)
+                  ))}
+                  onComplete={loadData}
+                />
+              ))}
               {overview.requests.filter((request) => request.id === openHandoverId).map((request) => <HandoverReportForm key={request.id} requestId={request.id} onClose={() => setOpenHandoverId(null)} onSubmitted={() => { setMessage({ type: 'success', text: 'Handover report submitted.' }); loadData(); }} />)}
             </section>
 
@@ -1756,8 +2001,8 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
               <label className="checkbox-row"><input type="checkbox" checked={emailNotifications} onChange={(event) => { setEmailNotifications(event.target.checked); window.sessionStorage.setItem('okoa_email_notifications', String(event.target.checked)); }} /> Receive leave and handover notifications</label>
             </section>
 
-            <section className="leave-section" id="delegations"><div className="leave-section-heading"><div><p className="leave-kicker">HANDOVER</p><h2>Handover report</h2><p className="leave-muted">Leave handovers assigned to you by colleagues.</p></div></div>{delegations.length === 0 ? <p className="leave-empty">No handover reports have been assigned to you.</p> : delegations.map((request) => <div className="profile-summary delegate-card" key={request.id}><div><strong>{request.requester_name || 'Employee'} · {leaveTypeName(request)} · {formatDate(request.start_date)} - {formatDate(request.end_date)} · {request.days_requested} days</strong><p>{request.handover_statement ? `Current status: ${request.handover_statement}` : 'Briefing: pending your confirmation.'}</p><div className="delegate-card-actions"><button type="button" className="leave-secondary-button" onClick={() => openRequestView(request, 'request')}>View Request</button><button type="button" className="leave-secondary-button" onClick={() => openRequestView(request, 'report')}>View report</button></div></div>{request.handover_statement && !request.handover_statement.startsWith('DECLINED:') ? <><p className="leave-muted">This handover has been actioned.</p><HandoverReportForm requestId={request.id} readOnly /></> : <HandoverAcceptance requestId={request.id} onComplete={loadData} />}</div>)}</section>
-            {canApprove && <section className="leave-section" id="approvals"><div className="leave-section-heading"><div><p className="leave-kicker">TEAM WORKFLOW</p><h2>Leave approvals</h2><p className="leave-muted">Review submitted requests and complete the next permitted action.</p></div></div><div className="approval-card-list">{pendingRequests.length === 0 ? <p className="leave-empty">No submitted leave requests are currently assigned to this approval queue.</p> : pendingRequests.map((request) => { const gate = request.handover_gate || {}; const handoverReady = !gate.required || (gate.assigned && gate.accepted && (!gate.report_required || gate.report_submitted)); return <ApprovalRequestCard key={`card-${request.id}`} request={request} leaveType={request.type_name} formatDate={formatDate} workflowLabel={workflowLabel} workflowStatusClass={workflowStatusClass} handoverReady={handoverReady} canVerify={(isHr || isSuperAdmin) && request.workflow_state === 'hr_verification'} waitingForDelegate={false} waitingForManager={false} onView={openRequestView}  onDecide={decideRequest} onChase={chaseDelegate} onVerify={verifyRequest} />; })}</div></section>}
+            <section className="leave-section" id="delegations"><div className="leave-section-heading"><div><p className="leave-kicker">HANDOVER</p><h2>Handover report</h2><p className="leave-muted">Leave handovers assigned to you by colleagues.</p></div></div>{delegations.length === 0 ? <p className="leave-empty">No handover reports have been assigned to you.</p> : delegations.map((request) => <div className="profile-summary delegate-card" key={request.id}><div><strong>{request.requester_name || 'Employee'} · {leaveTypeName(request)} · {formatDate(request.start_date)} - {formatDate(request.end_date)} · {request.days_requested} days</strong><p>{request.handover_statement ? `Current status: ${request.handover_statement}` : 'Briefing: pending your confirmation.'}</p><div className="delegate-card-actions"><button type="button" className="leave-secondary-button" onClick={() => openRequestView(request, 'request')}>View Request</button><button type="button" className="leave-secondary-button" onClick={() => openRequestView(request, 'report')}>View report</button></div></div><HandoverResponse request={request} onComplete={loadData} /></div>)}</section>
+            {canApprove && <section className="leave-section" id="approvals"><div className="leave-section-heading"><div><p className="leave-kicker">TEAM WORKFLOW</p><h2>Leave approvals</h2><p className="leave-muted">Review submitted requests and complete the next permitted action.</p></div></div><div className="approval-card-list">{pendingRequests.length === 0 ? <p className="leave-empty">No submitted leave requests are currently assigned to this approval queue.</p> : pendingRequests.map((request) => { const gate = request.handover_gate || {}; const handoverReady = !gate.required || (gate.assigned && gate.accepted && (!gate.report_required || gate.report_submitted)); return <ApprovalRequestCard key={`card-${request.id}`} request={request} leaveType={request.type_name} formatDate={formatDate} workflowLabel={workflowLabel} workflowStatusClass={workflowStatusClass} handoverReady={handoverReady} canVerify={(isHr || isSuperAdmin) && request.workflow_state === 'manager_verification'} waitingForDelegate={false} waitingForManager={false} onView={openRequestView}  onDecide={decideRequest} onChase={chaseDelegate} onVerify={verifyRequest} />; })}</div></section>}
 
             {isSuperAdmin && (
               <>
@@ -1777,7 +2022,7 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
                               <select value={user.role} onChange={(event) => updateAdminUserRole(user.id, event.target.value, user.is_superuser)}>
                                 <option value="employee">Employee</option>
                                 <option value="manager">Manager</option>
-                                <option value="hr_admin">HR Admin</option>
+                                <option value="system_admin">System Administrator</option>
                               </select>
                             </td>
                             <td>
@@ -1829,14 +2074,20 @@ const LeaveDashboard = ({ page = 'dashboard', currentUser, onUserUpdated, handle
         )))}
       </main>
 
-      {requestView && <div className="leave-modal-backdrop" role="presentation"><div className="leave-modal leave-modal-wide request-view-modal" role="dialog" aria-modal="true" aria-labelledby="request-view-title"><div className="leave-modal-heading"><div><p className="leave-kicker">LEAVE REQUEST #{requestView.request.id}</p><h2 id="request-view-title">{requestView.view === 'handover' ? 'Handover details' : requestView.view === 'report' ? 'Handover report' : requestView.view === 'more' ? 'Request actions' : 'Request details'}</h2></div><button className="leave-close" type="button" onClick={() => setRequestView(null)} aria-label="Close">×</button></div>{requestView.view === 'report' || requestView.view === 'handover' ? <><div className="request-summary-strip"><strong>{requestView.request.requester_name || currentUser.name}</strong><span>{requestView.request.department_name || 'Unassigned'} · {leaveTypeName(requestView.request)} · {formatDate(requestView.request.start_date)} - {formatDate(requestView.request.end_date)}</span></div><HandoverReportForm requestId={requestView.request.id} readOnly /></> : requestView.view === 'more' ? <div className="request-action-menu"><button type="button" className="leave-secondary-button" onClick={() => openRequestView(requestView.request, 'report')}>View Report</button><button type="button" className="leave-secondary-button" onClick={() => openRequestView(requestView.request, 'delegate')}>View Delegate</button><button type="button" className="leave-secondary-button" onClick={() => openRequestView(requestView.request, 'history')}>View History</button><a className="leave-secondary-button" href={`/api/leave/requests/${requestView.request.id}/handover/pdf`} target="_blank" rel="noreferrer">View PDF</a></div> : requestView.view === 'delegate' ? <div className="request-detail-grid"><strong>Delegate</strong><span>{requestView.request.handover_name || handoverUsers.find((peer) => peer.id === requestView.request.handover_user_id)?.name || 'Not assigned'}</span><strong>Acceptance</strong><span>{requestView.request.handover_agreed_at ? new Date(requestView.request.handover_agreed_at).toLocaleString() : 'Pending'}</span></div> : requestView.view === 'history' ? <div className="request-detail-grid"><strong>Submitted</strong><span>{requestView.request.applied_at ? new Date(requestView.request.applied_at).toLocaleString() : '-'}</span><strong>Workflow</strong><span>{workflowLabel(requestView.request)}</span><strong>Supervisor</strong><span>{requestView.request.supervisor_name || 'Pending'}</span><strong>Decision</strong><span>{requestView.request.supervisor_decision || 'Pending'}</span><strong>HR verification</strong><span>{requestView.request.hr_verification_date ? new Date(requestView.request.hr_verification_date).toLocaleString() : 'Pending'}</span></div> : <div className="request-detail-grid"><strong>Employee</strong><span>{requestView.request.requester_name || currentUser.name}</span><strong>Department</strong><span>{requestView.request.department_name || 'Unassigned'}</span><strong>Leave type</strong><span>{leaveTypeName(requestView.request)}</span><strong>Dates</strong><span>{formatDate(requestView.request.start_date)} - {formatDate(requestView.request.end_date)}</span><strong>Days</strong><span>{requestView.request.days_requested}</span><strong>Reason</strong><span>{requestView.request.reason || '-'}</span><strong>Status</strong><span>{workflowLabel(requestView.request)}</span><strong>Decision comment</strong><span>{requestView.request.decision_comment || 'No feedback recorded.'}</span></div>}<div className="leave-modal-actions"><button type="button" className="leave-secondary-button" onClick={() => setRequestView(null)}>Close</button></div></div></div>}
+      {requestView && <div className="leave-modal-backdrop" role="presentation"><div className="leave-modal leave-modal-wide request-view-modal" role="dialog" aria-modal="true" aria-labelledby="request-view-title"><div className="leave-modal-heading"><div><p className="leave-kicker">LEAVE REQUEST #{requestView.request.id}</p><h2 id="request-view-title">{requestView.view === 'handover' ? 'Handover details' : requestView.view === 'report' ? 'Handover report' : requestView.view === 'more' ? 'Request actions' : 'Request details'}</h2></div><button className="leave-close" type="button" onClick={() => setRequestView(null)} aria-label="Close">×</button></div>{requestView.view === 'report' || requestView.view === 'handover' ? <><div className="request-summary-strip"><strong>{requestView.request.requester_name || currentUser.name}</strong><span>{requestView.request.department_name || 'Unassigned'} · {leaveTypeName(requestView.request)} · {formatDate(requestView.request.start_date)} - {formatDate(requestView.request.end_date)}</span></div><HandoverReportForm requestId={requestView.request.id} readOnly /></> : requestView.view === 'more' ? <div className="request-action-menu"><button type="button" className="leave-secondary-button" onClick={() => openRequestView(requestView.request, 'report')}>View Report</button><button type="button" className="leave-secondary-button" onClick={() => openRequestView(requestView.request, 'delegate')}>View Delegate</button><button type="button" className="leave-secondary-button" onClick={() => openRequestView(requestView.request, 'history')}>View History</button><a className="leave-secondary-button" href={`/api/leave/requests/${requestView.request.id}/handover/pdf`} target="_blank" rel="noreferrer">View PDF</a></div> : requestView.view === 'delegate' ? <div className="request-detail-grid"><strong>Delegate</strong><span>{requestView.request.handover_name || handoverUsers.find((peer) => peer.id === requestView.request.handover_user_id)?.name || 'Not assigned'}</span><strong>Acceptance</strong><span>{requestView.request.handover_agreed_at ? new Date(requestView.request.handover_agreed_at).toLocaleString() : 'Pending'}</span></div> : requestView.view === 'history' ? <div className="request-detail-grid"><strong>Submitted</strong><span>{requestView.request.applied_at ? new Date(requestView.request.applied_at).toLocaleString() : '-'}</span><strong>Workflow</strong><span>{workflowLabel(requestView.request)}</span><strong>Supervisor</strong><span>{requestView.request.supervisor_name || 'Pending'}</span><strong>Decision</strong><span>{requestView.request.supervisor_decision || 'Pending'}</span><strong>Administration verification</strong><span>{requestView.request.manager_verification_date ? new Date(requestView.request.manager_verification_date).toLocaleString() : 'Pending'}</span></div> : <div className="request-detail-grid"><strong>Employee</strong><span>{requestView.request.requester_name || currentUser.name}</span><strong>Department</strong><span>{requestView.request.department_name || 'Unassigned'}</span><strong>Leave type</strong><span>{leaveTypeName(requestView.request)}</span><strong>Dates</strong><span>{formatDate(requestView.request.start_date)} - {formatDate(requestView.request.end_date)}</span><strong>Days</strong><span>{requestView.request.days_requested}</span><strong>Reason</strong><span>{requestView.request.reason || '-'}</span><strong>Status</strong><span>{workflowLabel(requestView.request)}</span><strong>Decision comment</strong><span>{requestView.request.decision_comment || 'No feedback recorded.'}</span></div>}<div className="leave-modal-actions"><button type="button" className="leave-secondary-button" onClick={() => setRequestView(null)}>Close</button></div></div></div>}
 
-      {showRequestForm && <LeaveApplicationWizard currentUser={currentUser} leaveTypes={overview.types} colleagues={handoverUsers} onClose={() => setShowRequestForm(false)} onSubmitted={async () => { setShowRequestForm(false); setMessage({ type: 'success', text: 'Leave request submitted.' }); await loadData(); }} />}
+      {showRequestForm && <LeaveApplicationWizard currentUser={currentUser} leaveTypes={overview.types} colleagues={handoverUsers} workflowSettings={adminWorkflowSettings} onClose={() => setShowRequestForm(false)} onSubmitted={async () => { setShowRequestForm(false); setMessage({ type: 'success', text: 'Leave request submitted.' }); await loadData(); }} />}
 
       {showLegacyRequestForm && <div className="leave-modal-backdrop" role="presentation"><div className="leave-modal leave-modal-wide" role="dialog" aria-modal="true" aria-labelledby="request-leave-title"><div className="leave-modal-heading"><div><p className="leave-kicker">NEW REQUEST</p><h2 id="request-leave-title">Request leave</h2></div><button className="leave-close" onClick={() => setShowLegacyRequestForm(false)} aria-label="Close">×</button></div><form onSubmit={submitRequest}><label>Leave type<select name="leave_type_id" value={form.leave_type_id} onChange={updateForm} required><option value="">Select leave type</option>{overview.types.map((type) => <option value={type.id} key={type.id}>{type.name}</option>)}</select></label><div className="leave-form-row"><label>First day<input type="date" name="start_date" value={form.start_date} onChange={updateForm} required /></label><label>Last day<input type="date" name="end_date" value={form.end_date} onChange={updateForm} required /></label><div className="days-preview"><span>Working days</span><strong>{workingDays()}</strong></div></div><label>Reason<textarea name="reason" value={form.reason} onChange={updateForm} rows="3" placeholder="Add a short reason for your request" required /></label><fieldset className="leave-fieldset"><legend>How we can reach you while away</legend><div className="leave-form-row"><label>Contact phone<input name="contact_phone" value={form.contact_phone} onChange={updateForm} required /></label><label>Contact email<input type="email" name="contact_email" value={form.contact_email} onChange={updateForm} required /></label></div><div className="leave-form-row"><label>Address<input name="address_line1" value={form.address_line1} onChange={updateForm} required /></label><label>City<input name="city" value={form.city} onChange={updateForm} required /></label></div><div className="leave-form-row"><label>Country<input name="country" value={form.country} onChange={updateForm} required /></label><label>Postal code<input name="postal_code" value={form.postal_code} onChange={updateForm} /></label></div></fieldset>{workingDays() > 2 && <fieldset className="leave-fieldset"><legend>Handover</legend><label>Colleague responsible<select name="handover_user_id" value={form.handover_user_id} onChange={updateForm} required><option value="">Select a colleague</option>{handoverUsers.map((peer) => <option value={peer.id} key={peer.id}>{peer.name}</option>)}</select></label>{workingDays() > 3 && <label>Full handover report<textarea name="handover_report" value={form.handover_report} onChange={updateForm} rows="4" required placeholder="List work, deadlines, contacts, and risks." /></label>}<p className="leave-helper">The assigned colleague must acknowledge responsibility before the request can be fully handed over.</p></fieldset>}<div className="leave-modal-actions"><button type="button" className="leave-secondary-button" onClick={() => setShowLegacyRequestForm(false)}>Back</button><button type="submit" className="leave-primary-button" disabled={submitting}>{submitting ? 'Submitting...' : 'Submit request'}</button></div></form></div></div>}
       {showProfile && <div className="leave-modal-backdrop" role="presentation"><div className="leave-modal leave-modal-wide" role="dialog" aria-modal="true" aria-labelledby="profile-title"><div className="leave-modal-heading"><div><p className="leave-kicker">YOUR DETAILS</p><h2 id="profile-title">Edit profile</h2></div><button className="leave-close" onClick={() => setShowProfile(false)} aria-label="Close">×</button></div><form onSubmit={saveProfile}><label>Profile photo<input type="file" accept="image/jpeg,image/png,image/gif,image/webp" onChange={changeProfilePhoto} /><span className="leave-helper">JPG, PNG, GIF, or WEBP up to 5 MB.</span></label>{profilePhoto && <button type="button" className="leave-text-button" onClick={removeProfilePhoto}>Remove photo</button>}<div className="leave-form-row">{[['employee_name','Employee name'],['job_position_title','Job position title']].map(([name,label]) => <label key={name}>{label}<input name={name} value={profileForm[name] || ''} onChange={(event) => setProfileForm({ ...profileForm, [name]: event.target.value })} required /></label>)}</div><div className="leave-form-row">{[['employer','Employer'],['department','Department']].map(([name,label]) => <label key={name}>{label}<input name={name} value={profileForm[name] || ''} onChange={(event) => setProfileForm({ ...profileForm, [name]: event.target.value })} required /></label>)}</div><fieldset className="leave-fieldset"><legend>Contact and address</legend><div className="leave-form-row">{[['contact_phone','Phone'],['contact_email','Email']].map(([name,label]) => <label key={name}>{label}<input name={name} value={profileForm[name] || ''} onChange={(event) => setProfileForm({ ...profileForm, [name]: event.target.value })} /></label>)}</div><div className="leave-form-row">{[['address_line1','Address'],['address_line2','Address line 2'],['city','City'],['country','Country'],['postal_code','Postal code']].map(([name,label]) => <label key={name}>{label}<input name={name} value={profileForm[name] || ''} onChange={(event) => setProfileForm({ ...profileForm, [name]: event.target.value })} /></label>)}</div></fieldset><div className="leave-modal-actions"><button type="button" className="leave-secondary-button" onClick={() => setShowProfile(false)}>Back</button><button type="submit" className="leave-primary-button">Save profile</button></div></form></div></div>}
       {decisionDialog?.request && (
-        <div className="leave-modal-backdrop decision-backdrop" role="presentation">
+        <div
+          className="leave-modal-backdrop decision-backdrop"
+          role="presentation"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setDecisionDialog(null);
+          }}
+        >
           <div className={`leave-modal decision-modal decision-${decisionDialog.decision}`} role="dialog" aria-modal="true" aria-labelledby="decision-title">
             <div className="decision-modal-icon" aria-hidden="true">{decisionDialog.decision === 'approve' ? '✓' : decisionDialog.decision === 'reject' ? '!' : '…'}</div>
             <div className="leave-modal-heading">

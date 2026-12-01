@@ -4,8 +4,16 @@ from app.models import DepartmentPageConfiguration
 
 def default_department_pages(name):
     normalized = str(name or "").casefold()
+    if "m-float" in normalized or "mfloat" in normalized:
+        return ["mfloat"]
     if "sales" in normalized or "marketing" in normalized:
-        return ["sales-reports", "organization-live"]
+        return [
+            "client-registration",
+            "sales-reports",
+            "telesales",
+            "organization-live",
+            "sales-live-tracking",
+        ]
     if "debt" in normalized or "collection" in normalized:
         return ["debt-collection"]
     if "customer" in normalized or "care" in normalized:
@@ -25,8 +33,6 @@ def default_department_pages(name):
             "okia-concern-report",
             "okia-escalation-report",
         ]
-    if "human resources" in normalized or normalized == "hr" or "people" in normalized:
-        return ["hr-module", "hr-verification"]
     return []
 
 

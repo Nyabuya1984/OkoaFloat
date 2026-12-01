@@ -2,6 +2,7 @@ import logging
 from logging.config import fileConfig
 
 from flask import current_app
+from sqlalchemy import inspect
 
 from alembic import context
 
@@ -51,6 +52,44 @@ def get_metadata():
     return target_db.metadata
 
 
+def _ensure_mysql_version_column_capacity(connection, configure_args):
+    if connection.dialect.name != "mysql":
+        return
+
+    table_name = configure_args.get("version_table", "alembic_version")
+    schema = configure_args.get("version_table_schema")
+    preparer = connection.dialect.identifier_preparer
+    qualified_table = (
+        f"{preparer.quote_schema(schema)}.{preparer.quote(table_name)}"
+        if schema
+        else preparer.quote(table_name)
+    )
+    inspector = inspect(connection)
+    if not inspector.has_table(table_name, schema=schema):
+        connection.exec_driver_sql(
+            f"CREATE TABLE {qualified_table} "
+            "(version_num VARCHAR(64) NOT NULL, PRIMARY KEY (version_num))"
+        )
+        return
+
+    version_column = next(
+        (
+            column
+            for column in inspector.get_columns(table_name, schema=schema)
+            if column["name"] == "version_num"
+        ),
+        None,
+    )
+    if version_column is None:
+        raise RuntimeError("Alembic version table has no version_num column")
+    if (getattr(version_column["type"], "length", None) or 0) < 64:
+        column_name = preparer.quote("version_num")
+        connection.exec_driver_sql(
+            f"ALTER TABLE {qualified_table} "
+            f"MODIFY {column_name} VARCHAR(64) NOT NULL"
+        )
+
+
 def run_migrations_offline():
     """Run migrations in 'offline' mode.
 
@@ -97,6 +136,7 @@ def run_migrations_online():
     connectable = get_engine()
 
     with connectable.connect() as connection:
+        _ensure_mysql_version_column_capacity(connection, conf_args)
         context.configure(
             connection=connection,
             target_metadata=get_metadata(),
@@ -105,6 +145,11 @@ def run_migrations_online():
 
         with context.begin_transaction():
             context.run_migrations()
+        if connection.dialect.name == "mysql":
+            # MySQL DDL commits implicitly, so persist the final version update.
+            connection.exec_driver_sql("COMMIT")
+        elif connection.in_transaction():
+            connection.commit()
 
 
 if context.is_offline_mode():

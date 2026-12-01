@@ -24,7 +24,7 @@ export const resolveSalesScope = (user) => {
   ).trim().toLowerCase();
   const role = String(user?.role || 'employee').trim().toLowerCase();
 
-  if (user?.is_superuser || ['super_admin', 'system_admin', 'hr_admin'].includes(role) || organizationalRole === 'general_manager' || department === 'all') {
+  if (user?.is_superuser || ['super_admin', 'system_admin', 'SYSTEM_ADMIN'].includes(role) || organizationalRole === 'general_manager' || department === 'all') {
     return 'org';
   }
   if (['department_manager', 'team_leader', 'manager'].includes(organizationalRole) || ['manager'].includes(role)) {

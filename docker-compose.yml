@@ -29,6 +29,7 @@ services:
     environment:
       DB_HOST: mysql
       DB_PORT: 3306
+      MQ_URL: amqp://guest:guest@host.docker.internal:5672/%2f
       FLASK_APP: run.py
       FLASK_ENV: ${FLASK_ENV:-development}
       TRUSTED_PROXY_HOPS: 1
@@ -38,10 +39,53 @@ services:
     depends_on:
       mysql:
         condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./backend/app:/app/app
+      - ./backend/migrations_okoa:/app/migrations_okoa
       - ./backend/uploads:/app/uploads
       - ./backend/logs:/app/logs
+
+  celery-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env
+    environment:
+      DB_HOST: mysql
+      DB_PORT: 3306
+      MQ_URL: amqp://guest:guest@host.docker.internal:5672/%2f
+      FLASK_APP: run.py
+      FLASK_ENV: ${FLASK_ENV:-development}
+    command: ["celery", "-A", "app.celery_app.celery_app", "worker", "--loglevel=info"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  celery-beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - ./backend/.env
+    environment:
+      DB_HOST: mysql
+      DB_PORT: 3306
+      MQ_URL: amqp://guest:guest@host.docker.internal:5672/%2f
+      FLASK_APP: run.py
+      FLASK_ENV: ${FLASK_ENV:-development}
+    command: ["celery", "-A", "app.celery_app.celery_app", "beat", "--loglevel=info"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
 
   frontend:
     build:

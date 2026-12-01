@@ -164,35 +164,41 @@ def create_app(config_name='default'):
         return {
             "error": {
                 "code": "TOO_MANY_REQUESTS",
-                "message": "Too many code requests. Please wait before trying again.",
+                "message": "Too many requests. Please wait before trying again.",
             }
         }, 429
     
     # Register blueprints
     from app.api.auth import auth_bp
     from app.api.leave import leave_bp
+    from app.api.mfloat import mfloat_bp
     from app.api.customer_care import customer_care_bp
     from app.api.okoa_customer_care import okoa_customer_care_bp
     from app.api.admin import admin_bp
     from app.api.sales import sales_bp
+    from app.api.internal_memos import internal_memos_bp
     from app.api.organization import (
         organization_bp,
         organization_compat_bp,
         reports_bp,
     )
+    from app.telemetry.sales_live_tracking import tracking_bp
     from app.utils.organization import cleanup_expired_locations
     from app.api.debt_collection import collector_bp, debt_collection_bp
     app.register_blueprint(auth_bp, url_prefix='/api/auth')
     app.register_blueprint(leave_bp, url_prefix='/api/leave')
+    app.register_blueprint(mfloat_bp, url_prefix='/api/mfloat')
     app.register_blueprint(customer_care_bp)
     app.register_blueprint(okoa_customer_care_bp)
     app.register_blueprint(admin_bp)
     app.register_blueprint(sales_bp)
+    app.register_blueprint(internal_memos_bp)
     app.register_blueprint(organization_bp)
     app.register_blueprint(organization_compat_bp)
     app.register_blueprint(reports_bp)
     app.register_blueprint(debt_collection_bp)
     app.register_blueprint(collector_bp)
+    app.register_blueprint(tracking_bp)
 
     @app.cli.command("seed-okia")
     def seed_okia_command():
@@ -216,6 +222,18 @@ def create_app(config_name='default'):
         deleted_count = cleanup_expired_locations()
         db.session.commit()
         app.logger.info("Deleted %s expired agent location records", deleted_count)
+
+    @app.cli.command("cleanup-sales-tracking")
+    def cleanup_sales_tracking_command():
+        """Delete expired sales telemetry using the configured location retention."""
+        from app.telemetry.sales_live_tracking import cleanup_tracking_telemetry
+
+        deleted = cleanup_tracking_telemetry()
+        app.logger.info(
+            "Deleted %s expired sales tracking pings and %s visit events",
+            deleted["pings"],
+            deleted["events"],
+        )
     
     @app.route('/favicon.ico')
     def favicon():
@@ -268,7 +286,7 @@ def create_app(config_name='default'):
                     or user.phone_number in {'+254700000001', SUPER_ADMIN_PHONE}
                 )
                 if is_protected_super_admin:
-                    user.role = 'SUPER_ADMIN'
+                    user.role = 'SYSTEM_ADMIN'
                     user.is_superuser = True
                 else:
                     user.is_superuser = False
@@ -283,15 +301,15 @@ def create_app(config_name='default'):
             )
             if not default_admin:
                 default_admin = User(
-                    employee_id='HR-0001',
+                    employee_id='ADMIN-0001',
                     full_name='System Administrator',
                     employee_name='System Administrator',
-                    job_position_title='Super Administrator',
+                    job_position_title='System Administrator',
                     employer='Okoa Float Ltd',
                     email=configured_admin_email or 'admin@okoa.local',
                     phone_number=SUPER_ADMIN_PHONE,
-                    department='HR',
-                    role='SUPER_ADMIN',
+                    department='Administration',
+                    role='SYSTEM_ADMIN',
                     is_active=True,
                     is_superuser=True,
                     account_status='approved',
@@ -302,7 +320,7 @@ def create_app(config_name='default'):
             else:
                 default_admin.full_name = 'System Administrator'
                 default_admin.employee_name = 'System Administrator'
-                default_admin.job_position_title = 'Super Administrator'
+                default_admin.job_position_title = 'System Administrator'
                 default_admin.employer = 'Okoa Float Ltd'
                 if (
                     configured_admin_email
@@ -310,19 +328,19 @@ def create_app(config_name='default'):
                 ):
                     default_admin.email = configured_admin_email
                 default_admin.phone_number = SUPER_ADMIN_PHONE
-                default_admin.department = 'HR'
-                default_admin.role = 'SUPER_ADMIN'
+                default_admin.department = 'Administration'
+                default_admin.role = 'SYSTEM_ADMIN'
                 default_admin.is_active = True
                 default_admin.is_superuser = True
                 default_admin.account_status = 'approved'
                 default_admin.approved_at = default_admin.approved_at or datetime.utcnow()
-                default_admin.employee_id = default_admin.employee_id or 'HR-0001'
+                default_admin.employee_id = default_admin.employee_id or 'ADMIN-0001'
 
             if needs_initial_admin_password:
                 default_admin.must_change_password = True
                 default_admin.set_password(SUPER_ADMIN_PASSWORD)
             db.session.commit()
-            app.logger.info('Ensured default super-admin account is canonicalized and protected')
+            app.logger.info('Ensured default System Administrator account is canonicalized and protected')
             try:
                 ensure_default_leave_types()
                 app.logger.info('Ensured default leave types are available for the leave request wizard.')
@@ -334,12 +352,12 @@ def create_app(config_name='default'):
                 and default_admin.email.strip().lower() == 'admin@okoa.local'
             ):
                 app.logger.warning(
-                    "The default super-admin still uses a placeholder email; set ADMIN_EMAIL "
+                    "The default System Administrator still uses a placeholder email; set ADMIN_EMAIL "
                     "to configure the administrator contact address."
                 )
         except Exception:
             db.session.rollback()
-            app.logger.warning('Skipping default super-admin bootstrap until the database schema is migrated.')
+            app.logger.warning('Skipping default System Administrator bootstrap until the database schema is migrated.')
 
     return app
 

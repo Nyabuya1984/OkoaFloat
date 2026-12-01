@@ -11,8 +11,10 @@ RUN apt-get update \
         libcairo2 \
         libffi-dev \
         libgdk-pixbuf-2.0-0 \
+        libreoffice-calc-nogui \
         libpango-1.0-0 \
         libpangoft2-1.0-0 \
+        python3-uno \
         shared-mime-info \
     && rm -rf /var/lib/apt/lists/*
 

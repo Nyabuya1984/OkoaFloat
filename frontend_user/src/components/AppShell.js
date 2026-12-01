@@ -19,6 +19,9 @@ const AppShell = ({
   canAccessUserAccounts,
   onStartUserAccess,
   onStopUserAccess,
+  isFieldAgent,
+  liveLocationEnabled,
+  onToggleLiveLocation,
 }) => {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -28,6 +31,18 @@ const AppShell = ({
   const [accessError, setAccessError] = useState('');
   const location = useLocation();
   const navigate = useNavigate();
+  const mfloatRoles = currentUser?.mfloat_roles
+    || currentUser?.active_assignment?.mfloat_roles
+    || [];
+  const mfloatDepartment = [
+    currentUser?.department,
+    currentUser?.department_name,
+    currentUser?.active_assignment?.department,
+    currentUser?.active_assignment?.department_name,
+  ].some((value) => /m[\s-]?float/i.test(String(value || '')));
+  const isMFloatContext = location.pathname === '/dashboard/mfloat'
+    || mfloatRoles.length > 0
+    || mfloatDepartment;
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -96,14 +111,14 @@ const AppShell = ({
     try {
       await onStopUserAccess?.();
     } catch (error) {
-      setAccessError(error.message || 'Unable to restore the super-admin account.');
+      setAccessError(error.message || 'Unable to restore the System Administrator account.');
     } finally {
       setAccessingAccount(false);
     }
   };
 
   return (
-    <div className={`app-shell ${darkMode ? 'dark-shell' : ''}`}>
+    <div className={`app-shell ${darkMode ? 'dark-shell' : ''} ${isMFloatContext ? 'mfloat-shell' : ''}`}>
       <Sidebar
         isOpen={sidebarOpen}
         isCollapsed={sidebarCollapsed}
@@ -121,13 +136,13 @@ const AppShell = ({
             </div>
             <div className="role-preview-actions">
               <button type="button" className="role-preview-exit" onClick={stopAccess} disabled={accessingAccount}>
-                {accessingAccount ? 'Returning…' : 'Return to super admin'}
+                {accessingAccount ? 'Returning…' : 'Return to System Administrator'}
               </button>
             </div>
             {accessError && <span role="alert">{accessError}</span>}
           </div>
         ) : canAccessUserAccounts && (
-          <div className="role-preview-banner" aria-label="Super-admin account access">
+          <div className="role-preview-banner" aria-label="System Administrator account access">
             <div className="role-preview-copy">
               <strong>Administrative account access</strong>
               <span>Select an active user account to inspect its dashboard in read-only mode.</span>
@@ -182,6 +197,9 @@ const AppShell = ({
           onToggleTheme={() => setDarkMode((value) => !value)}
           onToggleSidebar={() => setSidebarCollapsed((value) => !value)}
           dashboardLabel={dashboardLabel}
+          isFieldAgent={isFieldAgent}
+          liveLocationEnabled={liveLocationEnabled}
+          onToggleLiveLocation={onToggleLiveLocation}
         />
         <div className="app-shell-body">
           {featureError && <div className="leave-alert error" role="alert">{featureError}</div>}

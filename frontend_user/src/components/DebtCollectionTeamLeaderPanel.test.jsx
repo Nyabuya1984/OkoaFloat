@@ -172,7 +172,7 @@ test('team leader gets a visible failure status when upload fails', async () => 
   container.remove();
 });
 
-test('team leader can identify and permanently delete duplicate entries only', async () => {
+test('team leader can identify duplicates but cannot permanently delete them', async () => {
   apiClient.get.mockImplementation((path) => {
     if (path.includes('/loans?')) {
       return Promise.resolve({
@@ -213,16 +213,14 @@ test('team leader can identify and permanently delete duplicate entries only', a
   expect(row.textContent).toContain('Duplicate');
   const deleteDuplicate = Array.from(row.querySelectorAll('button'))
     .find((button) => button.textContent === 'Delete duplicate permanently');
-  await act(async () => deleteDuplicate.click());
-  expect(apiClient.delete).toHaveBeenCalledWith('/api/debt-collection/loans/21/permanent');
-  expect(confirm).toHaveBeenCalledWith(expect.stringContaining('This cannot be undone'));
-  expect(container.textContent).toContain('permanently deleted');
-  confirm.mockRestore();
+  expect(deleteDuplicate).toBeUndefined();
+  expect(Array.from(row.querySelectorAll('button')).some((button) => button.textContent === 'Archive')).toBe(true);
+  expect(apiClient.delete).not.toHaveBeenCalled();
   await act(async () => root.unmount());
   container.remove();
 });
 
-test('team leader can edit and soft-delete an account from the actions column', async () => {
+test('team leader can edit and archive an account from the actions column', async () => {
   const confirm = jest.spyOn(window, 'confirm').mockReturnValue(true);
   const { container, root } = await mountPanel();
 
@@ -247,15 +245,15 @@ test('team leader can edit and soft-delete an account from the actions column', 
   );
   expect(container.textContent).toContain('Debtor and loan details updated.');
 
-  const deleteButton = Array.from(container.querySelectorAll('button'))
-    .find((button) => button.textContent === 'Delete');
+  const archiveButton = Array.from(container.querySelectorAll('button'))
+    .find((button) => button.textContent === 'Archive');
   await act(async () => {
-    deleteButton.click();
+    archiveButton.click();
     await Promise.resolve();
   });
   expect(confirm).toHaveBeenCalled();
-  expect(apiClient.delete).toHaveBeenCalledWith('/api/debt-collection/loans/21');
-  expect(container.textContent).toContain('Loan record for Mina Wanjiku deleted.');
+  expect(apiClient.post).toHaveBeenCalledWith('/api/debt-collection/loans/21/archive', {});
+  expect(container.textContent).toContain('Loan record for Mina Wanjiku archived.');
   confirm.mockRestore();
   await act(async () => root.unmount());
   container.remove();

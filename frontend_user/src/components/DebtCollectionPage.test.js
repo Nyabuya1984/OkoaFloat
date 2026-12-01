@@ -288,7 +288,8 @@ test('account activity shows full entry details when there are no calls', async 
         first_name: 'Amina',
         other_names: 'Otieno',
         agent_name: 'Amina Otieno',
-        agent_number: '254700000009',
+        agent_number: 'AG-009',
+        primary_phone: '254700000009',
         owner_msisdn: '254700000010',
         operator_msisdn: '254700000011',
         agent_no: 'AG-009',
@@ -481,7 +482,7 @@ test('department manager can view selected entries, edit one, and use authorized
     cell.textContent.trim() || cell.querySelector('input[type="checkbox"]')
   ))).toBe(true);
   expect(Array.from(firstEntryRow.querySelectorAll('button')).map((button) => button.textContent.trim()))
-    .toEqual(expect.arrayContaining(['View', 'Edit', 'Log call', 'Delete']));
+    .toEqual(expect.arrayContaining(['View', 'Edit', 'Log call', 'Archive']));
   await act(async () => {
     Simulate.change(container.querySelector('[aria-label="Select Mina Wanjiku"]'), { target: { checked: true } });
     Simulate.change(container.querySelector('[aria-label="Select Amina Otieno"]'), { target: { checked: true } });
@@ -517,7 +518,7 @@ test('department manager can view selected entries, edit one, and use authorized
   container.remove();
 });
 
-test('department manager can permanently delete a duplicate loan only', async () => {
+test('department manager cannot permanently delete a duplicate loan', async () => {
   apiClient.get.mockImplementation((path) => {
     if (path.startsWith('/api/debt-collection/summary')) {
       return Promise.resolve({
@@ -532,6 +533,7 @@ test('department manager can permanently delete a duplicate loan only', async ()
           },
         },
       });
+
     }
     if (path.startsWith('/api/debt-collection/loans')) {
       return Promise.resolve({ data: { data: [{
@@ -563,23 +565,13 @@ test('department manager can permanently delete a duplicate loan only', async ()
     }
     return Promise.resolve({ data: { data: [] } });
   });
-  apiClient.request.mockResolvedValue({ data: { data: { permanently_deleted: true } } });
-  const confirm = jest.spyOn(window, 'confirm').mockReturnValue(true);
   const { container, root } = await mountPage();
   const duplicateDeleteButton = Array.from(
     container.querySelectorAll('[data-loan-id="31"] button'),
   ).find((button) => button.textContent === 'Delete duplicate permanently');
 
-  expect(duplicateDeleteButton).toBeTruthy();
-  await act(async () => duplicateDeleteButton.click());
-  expect(apiClient.request).toHaveBeenCalledWith(
-    expect.objectContaining({
-      url: apiUrl('/api/debt-collection/loans/31/permanent'),
-      method: 'DELETE',
-    }),
-  );
-  expect(confirm).toHaveBeenCalledTimes(1);
-  confirm.mockRestore();
+  expect(duplicateDeleteButton).toBeUndefined();
+  expect(apiClient.request).not.toHaveBeenCalled();
   await act(async () => root.unmount());
   container.remove();
 });
@@ -635,6 +627,162 @@ test('group leader cannot permanently delete a duplicate loan', async () => {
 
   expect(duplicateDeleteButton).toBeUndefined();
   expect(apiClient.delete).not.toHaveBeenCalled();
+  await act(async () => root.unmount());
+  container.remove();
+});
+
+test('bulk, row, and interaction actions open the personalized reminder composer', async () => {
+  const record = {
+    id: 401,
+    debtor_id: 501,
+    agent_name: 'Amina Customer',
+    first_name: 'Amina',
+    business_name: 'Amina Shop',
+    primary_phone: '254712345678',
+    loan_amount: '20000.00',
+    amount_paid: '0.00',
+    loan_balance: '20000.00',
+    outstanding_amount: '20000.00',
+    status: 'overdue',
+    portfolio_status: 'ACTIVE',
+    collector_name: 'Debt Collector',
+    is_duplicate: false,
+  };
+  apiClient.get.mockImplementation((path) => {
+    if (path.startsWith('/api/debt-collection/summary')) {
+      return Promise.resolve({
+        data: { data: { permissions: { can_manage: true, can_manage_portfolio: true, can_send_reminders: true } } },
+      });
+    }
+    if (path.startsWith('/api/debt-collection/loans')) {
+      return Promise.resolve({ data: { data: [record] } });
+    }
+    if (path === '/api/debt-collection/analytics') {
+      return Promise.resolve({ data: { data: {
+        portfolio: { accounts: 1, outstanding: '20000' },
+        period_recovered: '0',
+        period_calls: 0,
+        collectors: [],
+        interactions: [],
+        recovery_trends: [],
+      } } });
+    }
+    return Promise.resolve({ data: { data: [] } });
+  });
+  apiClient.request.mockImplementation(({ url }) => {
+    if (url.includes('/sms-deliveries')) {
+      return Promise.resolve({ data: { data: [{
+        id: 700,
+        campaign_name: 'Account repayment reminder',
+        phone: '254712345678',
+        outstanding_balance: '20000.00',
+        message: 'Amina, please pay Ksh 20,000.00.',
+        status: 'SENT',
+        attempts: 1,
+        created_at: '2026-11-27T08:00:00',
+      }, {
+        id: 701,
+        campaign_name: 'Failed repayment reminder',
+        phone: '254712345678',
+        outstanding_balance: '20000.00',
+        message: 'Please pay your balance.',
+        status: 'FAILED',
+        attempts: 2,
+        last_error: 'Provider is temporarily unavailable',
+        created_at: '2026-11-27T07:00:00',
+      }] } });
+    }
+    if (url.includes('/reminder-templates') || url.includes('/reminder-campaigns?')) {
+      return Promise.resolve({ data: { data: [] } });
+    }
+    return Promise.resolve({ data: { data: { eligible_count: 1, skipped_count: 0, previews: [] } } });
+  });
+
+  const { container, root } = await mountPage();
+  const openButton = async (label) => {
+    const button = Array.from(container.querySelectorAll('button'))
+      .find((item) => item.textContent.includes(label));
+    expect(button).toBeTruthy();
+    await act(async () => button.click());
+    expect(container.textContent).toContain('Compose SMS campaign');
+    await act(async () => container.querySelector('button[aria-label="Close reminder composer"]').click());
+  };
+
+  await openButton('SMS reminder');
+  const logCallButton = Array.from(container.querySelectorAll('button'))
+    .find((item) => item.textContent.includes('Log call'));
+  await act(async () => logCallButton.click());
+  expect(container.textContent).toContain('Log interaction');
+  await act(async () => Promise.resolve());
+  expect(container.textContent).toContain('SMS DELIVERY');
+  expect(container.textContent).toContain('Sent successfully');
+  expect(container.textContent).toContain('Amina, please pay Ksh 20,000.00.');
+  expect(container.textContent).toContain('Failed');
+  expect(container.textContent).toContain('Provider is temporarily unavailable');
+  const auditTrail = [...container.querySelectorAll('summary')]
+    .find((summary) => summary.textContent.includes('chronological interaction history'));
+  expect(auditTrail).toBeTruthy();
+  await act(async () => auditTrail.click());
+  expect(container.textContent).toContain('SMS reminder · Sent successfully');
+  const modalReminderButton = Array.from(container.querySelectorAll('button'))
+    .find((item) => item.textContent.includes('Send SMS Reminder'));
+  await act(async () => modalReminderButton.click());
+  expect(container.textContent).toContain('Compose SMS campaign');
+  await act(async () => container.querySelector('button[aria-label="Close reminder composer"]').click());
+  await act(async () => container.querySelector('button[aria-label="Close interaction dialog"]').click());
+
+  const checkbox = container.querySelector('input[aria-label="Select Amina Customer"]');
+  await act(async () => Simulate.change(checkbox, { target: { checked: true } }));
+  await openButton('Review & Send SMS');
+
+  await act(async () => root.unmount());
+  container.remove();
+});
+
+test('collector portfolio supports checkbox selection and bulk reminders', async () => {
+  const record = {
+    id: 511,
+    agent_name: 'Brian Customer',
+    business_name: 'Brian Shop',
+    primary_phone: '254700000002',
+    loan_balance: '17000.00',
+    outstanding_amount: '17000.00',
+    status: 'overdue',
+    is_assigned_to_me: true,
+  };
+  apiClient.get.mockImplementation((path) => {
+    if (path.startsWith('/api/debt-collection/summary')) {
+      return Promise.resolve({
+        data: { data: { permissions: { can_send_reminders: true, can_collect: true } } },
+      });
+    }
+    if (path === '/api/collector/my-portfolio') {
+      return Promise.resolve({ data: { data: [record] } });
+    }
+    if (path === '/api/collector/analytics') {
+      return Promise.resolve({ data: { data: {} } });
+    }
+    if (path.startsWith('/api/debt-collection/')) {
+      return Promise.resolve({ data: { data: [] } });
+    }
+    return Promise.resolve({ data: { data: [] } });
+  });
+  apiClient.request.mockImplementation(({ url }) => {
+    if (url.includes('/reminder-templates') || url.includes('/reminder-campaigns?')) {
+      return Promise.resolve({ data: { data: [] } });
+    }
+    return Promise.resolve({ data: { data: { eligible_count: 1, skipped_count: 0, previews: [] } } });
+  });
+
+  const { container, root } = await mountPage();
+  expect(container.textContent).toContain('My accounts');
+  const checkbox = container.querySelector('input[aria-label="Select all eligible accounts"]');
+  await act(async () => Simulate.change(checkbox, { target: { checked: true } }));
+  const sendButton = Array.from(container.querySelectorAll('button'))
+    .find((button) => button.textContent.includes('Review & Send SMS'));
+  expect(sendButton).toBeTruthy();
+  await act(async () => sendButton.click());
+  expect(container.textContent).toContain('Compose SMS campaign');
   await act(async () => root.unmount());
   container.remove();
 });

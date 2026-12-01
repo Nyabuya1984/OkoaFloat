@@ -1,5 +1,5 @@
-import React, { useMemo, useRef, useState } from 'react';
-import { createLeaveRequest } from '../services/leaveApi';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createLeaveRequest, getHandoverUsers } from '../services/leaveApi';
 import HandoverReportForm, { emptyReport } from './HandoverReportForm';
 import { getAuthToken } from '../services/authStorage';
 
@@ -17,7 +17,16 @@ const workingDays = (start, end) => {
   return days;
 };
 
-export default function LeaveApplicationWizard({ currentUser, leaveTypes, balances = [], colleagues, onClose, onSubmitted, onViewRequests }) {
+export default function LeaveApplicationWizard({
+  currentUser,
+  leaveTypes,
+  balances = [],
+  colleagues,
+  workflowSettings = {},
+  onClose,
+  onSubmitted,
+  onViewRequests,
+}) {
   const [draft] = useState(() => {
     try {
       return JSON.parse(window.sessionStorage.getItem('okoa-leave-draft') || '{}') || {};
@@ -33,6 +42,9 @@ export default function LeaveApplicationWizard({ currentUser, leaveTypes, balanc
   const [handoverReport, setHandoverReport] = useState(() => draft.handover_report_details || emptyReport());
   const [handoverReportSubmitted, setHandoverReportSubmitted] = useState(() => Boolean(draft.handover_report_submitted));
   const [createdRequestId, setCreatedRequestId] = useState(() => draft.created_leave_request_id || null);
+  const [availableColleagues, setAvailableColleagues] = useState(colleagues || []);
+  const [loadingColleagues, setLoadingColleagues] = useState(false);
+  const [colleagueError, setColleagueError] = useState('');
   const [supportingFiles, setSupportingFiles] = useState([]);
   const attachmentInput = useRef(null);
   const [form, setForm] = useState(() => ({
@@ -46,11 +58,57 @@ export default function LeaveApplicationWizard({ currentUser, leaveTypes, balanc
   const hasLeaveTypes = safeLeaveTypes.length > 0;
   const selectedType = safeLeaveTypes.find((type) => String(type.id) === String(form.leave_type_id));
   const selectedBalance = balances.find((balance) => String(balance.leave_type_id) === String(form.leave_type_id));
+  const handoverThresholdDays = Number(workflowSettings.handover_threshold_days ?? 2);
+  const handoverReportThresholdDays = Number(
+    workflowSettings.handover_report_threshold_days ?? 3,
+  );
+  const requireDelegate = workflowSettings.require_delegate_for_extended_leave !== false;
   const remainingAfterRequest = selectedBalance
     ? Number(selectedBalance.available_days || 0) - days
     : null;
-  const handoverRequired = days > 2;
-  const reportRequired = days > 3 && selectedType && !['SICK', 'UNPAID'].includes(String(selectedType.code || '').toUpperCase());
+  const handoverRequired = requireDelegate && days > handoverThresholdDays;
+  const reportRequired = days > handoverReportThresholdDays
+    && selectedType
+    && !['SICK', 'UNPAID'].includes(String(selectedType.code || '').toUpperCase());
+
+  useEffect(() => {
+    if (!form.start_date || !form.end_date || form.end_date < form.start_date) {
+      setAvailableColleagues([]);
+      setLoadingColleagues(false);
+      setForm((current) => current.handover_user_id
+        ? { ...current, handover_user_id: '' }
+        : current);
+      setColleagueError(form.end_date && form.start_date ? 'Choose an end date on or after the first day.' : '');
+      return undefined;
+    }
+
+    let active = true;
+    setLoadingColleagues(true);
+    setColleagueError('');
+    getHandoverUsers({ startDate: form.start_date, endDate: form.end_date })
+      .then((response) => {
+        if (!active) return;
+        const candidates = Array.isArray(response.data) ? response.data : [];
+        setAvailableColleagues(candidates);
+        setForm((current) => (
+          current.handover_user_id
+          && !candidates.some((person) => String(person.id) === String(current.handover_user_id))
+            ? { ...current, handover_user_id: '' }
+            : current
+        ));
+      })
+      .catch((requestError) => {
+        if (!active) return;
+        setAvailableColleagues([]);
+        setForm((current) => ({ ...current, handover_user_id: '' }));
+        setColleagueError(requestError.message || 'Unable to check colleague availability.');
+      })
+      .finally(() => {
+        if (active) setLoadingColleagues(false);
+      });
+
+    return () => { active = false; };
+  }, [form.start_date, form.end_date]);
   const update = (field, value) => {
     setForm((current) => ({ ...current, [field]: value }));
     if (['leave_type_id', 'start_date', 'end_date'].includes(field)) setHandoverReportSubmitted(false);
@@ -58,12 +116,12 @@ export default function LeaveApplicationWizard({ currentUser, leaveTypes, balanc
 
   const validateStep = () => {
     if (step === 1) {
-      if (!hasLeaveTypes) return 'Leave types are not available yet. Ask HR to configure at least one leave type before submitting a request.';
+      if (!hasLeaveTypes) return 'Leave types are not available yet. Ask Administration to configure at least one leave type before submitting a request.';
       if (!form.leave_type_id || !form.start_date || !form.end_date || !form.reason.trim()) return 'Complete leave type, dates, and reason.';
       if (days <= 0) return 'Choose a date range containing at least one working day.';
       if (!form.declaration || !form.employee_signature.trim() || !form.declaration_date) return 'Accept the declaration and provide your typed signature and date.';
     }
-    if (step === 2 && handoverRequired && (!form.handover_user_id || !form.handover_notes.trim())) return 'A handover person and handover notes are required for leaves longer than 2 days.';
+    if (step === 2 && handoverRequired && (!form.handover_user_id || !form.handover_notes.trim())) return `A handover person and handover notes are required for leaves longer than ${handoverThresholdDays} working days.`;
     if (step === 2 && reportRequired && !handoverReportSubmitted) return 'Complete and submit the full handover report before proceeding.';
     if (step === 3 && reportRequired && !handoverReportSubmitted) return 'Submit the required full handover report before submitting this leave request.';
     return '';
@@ -89,7 +147,7 @@ export default function LeaveApplicationWizard({ currentUser, leaveTypes, balanc
   const submit = async (event) => {
     event.preventDefault();
     if (isReadOnlyAccountAccess) {
-      setError('Leave requests cannot be submitted during read-only account access. Return to the super admin, then have the employee submit from their own account.');
+      setError('Leave requests cannot be submitted during read-only account access. Return to the System Administrator, then have the employee submit from their own account.');
       return;
     }
     const validationError = validateStep();
@@ -105,7 +163,7 @@ export default function LeaveApplicationWizard({ currentUser, leaveTypes, balanc
         ...(reportRequired ? { handover_report_details: handoverReport } : {}),
         supporting_attachments_expected: supportingFiles.length > 0,
         declaration_accepted: form.declaration,
-        handover_name: colleagues.find((item) => String(item.id) === String(form.handover_user_id))?.name || '',
+        handover_name: availableColleagues.find((item) => String(item.id) === String(form.handover_user_id))?.name || '',
       };
       const created = createdRequestId ? { data: { id: createdRequestId } } : await createLeaveRequest(payload);
       const requestId = created.data?.id;
@@ -125,8 +183,8 @@ export default function LeaveApplicationWizard({ currentUser, leaveTypes, balanc
         }
       }
       window.sessionStorage.removeItem('okoa-leave-draft');
+      setRequestSubmitted(true);
       if (onSubmitted) onSubmitted();
-      else setRequestSubmitted(true);
     } catch (requestError) {
       setError(requestError.message);
     } finally {
@@ -145,7 +203,7 @@ export default function LeaveApplicationWizard({ currentUser, leaveTypes, balanc
           <button className="leave-secondary-button" type="button" onClick={onClose}>Close</button>
         </div>
         <div className="leave-alert info" role="status">
-          Leave requests cannot be submitted during read-only account access. Use “Return to super admin” above, then have the employee sign in to submit their request.
+          Leave requests cannot be submitted during read-only account access. Use “Return to System Administrator” above, then have the employee sign in to submit their request.
         </div>
       </section>
     );
@@ -182,18 +240,21 @@ export default function LeaveApplicationWizard({ currentUser, leaveTypes, balanc
           <button type="button" className="leave-primary-button" onClick={onViewRequests}>View my leave requests</button>
         </div>
       ) : <form noValidate onSubmit={submit}>
-        {step === 1 && <fieldset className="leave-fieldset"><legend>Leave details</legend>{!hasLeaveTypes ? <div className="leave-alert error" role="alert">Leave types have not been configured yet. Please contact HR to add the leave categories before applying.</div> : <label>Leave type<select value={form.leave_type_id} onChange={(event) => update('leave_type_id', event.target.value)} disabled={!hasLeaveTypes}><option value="">Select leave type</option>{safeLeaveTypes.map((type) => <option value={type.id} key={type.id}>{type.name}</option>)}</select></label>}<div className="leave-form-row"><label>First day<input type="date" value={form.start_date} onChange={(event) => update('start_date', event.target.value)} required /></label><label>Last day<input type="date" value={form.end_date} onChange={(event) => update('end_date', event.target.value)} required /></label><div className="days-preview"><span>Number of days</span><strong>{days}</strong></div></div>{selectedType && selectedType.code?.toUpperCase() !== 'UNPAID' && <div className="leave-balance-preview" aria-live="polite"><div><span>Available before request</span><strong>{selectedBalance?.available_days ?? selectedType.annual_entitlement_days ?? selectedType.default_days_per_year ?? 0} days</strong></div><div><span>Estimated remaining after request</span><strong className={remainingAfterRequest !== null && remainingAfterRequest < 0 ? 'negative' : ''}>{remainingAfterRequest === null ? 'Balance loading' : `${remainingAfterRequest} days`}</strong></div><small>Final working-day count and balance are confirmed when you submit.</small></div>}<label>Reason<textarea value={form.reason} onChange={(event) => update('reason', event.target.value)} required /></label><label className="checkbox-row"><input type="checkbox" checked={form.declaration} onChange={(event) => update('declaration', event.target.checked)} /> {declaration}</label><div className="leave-form-row"><label>Typed signature<input value={form.employee_signature} onChange={(event) => update('employee_signature', event.target.value)} required /></label><label>Declaration date<input type="date" value={form.declaration_date} onChange={(event) => update('declaration_date', event.target.value)} required /></label></div></fieldset>}
+        {step === 1 && <fieldset className="leave-fieldset"><legend>Leave details</legend>{!hasLeaveTypes ? <div className="leave-alert error" role="alert">Leave types have not been configured yet. Please contact Administration to add the leave categories before applying.</div> : <label>Leave type<select value={form.leave_type_id} onChange={(event) => update('leave_type_id', event.target.value)} disabled={!hasLeaveTypes}><option value="">Select leave type</option>{safeLeaveTypes.map((type) => <option value={type.id} key={type.id}>{type.name}</option>)}</select></label>}<div className="leave-form-row"><label>First day<input type="date" value={form.start_date} onChange={(event) => update('start_date', event.target.value)} required /></label><label>Last day<input type="date" value={form.end_date} onChange={(event) => update('end_date', event.target.value)} required /></label><div className="days-preview"><span>Number of days</span><strong>{days}</strong></div></div>{selectedType && selectedType.code?.toUpperCase() !== 'UNPAID' && <div className="leave-balance-preview" aria-live="polite"><div><span>Available before request</span><strong>{selectedBalance?.available_days ?? selectedType.annual_entitlement_days ?? selectedType.default_days_per_year ?? 0} days</strong></div><div><span>Estimated remaining after request</span><strong className={remainingAfterRequest !== null && remainingAfterRequest < 0 ? 'negative' : ''}>{remainingAfterRequest === null ? 'Balance loading' : `${remainingAfterRequest} days`}</strong></div><small>Final working-day count and balance are confirmed when you submit.</small></div>}<label>Reason<textarea value={form.reason} onChange={(event) => update('reason', event.target.value)} required /></label><label className="checkbox-row"><input type="checkbox" checked={form.declaration} onChange={(event) => update('declaration', event.target.checked)} /> {declaration}</label><div className="leave-form-row"><label>Typed signature<input value={form.employee_signature} onChange={(event) => update('employee_signature', event.target.value)} required /></label><label>Declaration date<input type="date" value={form.declaration_date} onChange={(event) => update('declaration_date', event.target.value)} required /></label></div></fieldset>}
         {step === 2 && (
           <fieldset className="leave-fieldset">
             <legend>Handover requirement</legend>
             <p className="leave-muted">
               {handoverRequired
-                ? 'If taking more than two days, indicate below the person who will handle your work during your absence.'
-                : 'No handover is required for leaves of 2 working days or fewer.'}
+                ? `For leave longer than ${handoverThresholdDays} working days, indicate the person who will handle your work during your absence.`
+                : `No handover is required for leaves of ${handoverThresholdDays} working days or fewer.`}
             </p>
             {handoverRequired && <>
-              <label>Handover person<select value={form.handover_user_id} onChange={(event) => update('handover_user_id', event.target.value)} required><option value="">Select colleague</option>{colleagues.map((person) => <option value={person.id} key={person.id}>{person.name}</option>)}</select></label>
+              <label>Handover person<select value={form.handover_user_id} onChange={(event) => update('handover_user_id', event.target.value)} required disabled={loadingColleagues || Boolean(colleagueError)}><option value="">{loadingColleagues ? 'Checking availability…' : 'Select an available colleague'}</option>{availableColleagues.map((person) => <option value={person.id} key={person.id}>{person.name}</option>)}</select></label>
+              {colleagueError && <p className="leave-alert error" role="alert">{colleagueError}</p>}
+              {!loadingColleagues && !colleagueError && !availableColleagues.length && form.start_date && form.end_date && <p className="leave-muted">No colleagues are available for handover during these dates.</p>}
               <label>Handover notes<textarea value={form.handover_notes} onChange={(event) => update('handover_notes', event.target.value)} required /></label>
+              <p className="leave-muted">After submission, your colleague will receive an SMS and must reply ACCEPT [Leave_ID] before managers can review the request. A REJECT reply ends the request.</p>
             </>}
             <label>Supporting information<textarea value={form.supporting_info} onChange={(event) => update('supporting_info', event.target.value)} /></label>
             <label className="leave-supporting-upload">Supporting attachment (optional)
@@ -202,10 +263,10 @@ export default function LeaveApplicationWizard({ currentUser, leaveTypes, balanc
                 const invalid = selected.find((file) => {
                   const validType = ['application/pdf', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'].includes(file.type)
                     || /\.(pdf|docx)$/i.test(file.name);
-                  return !validType || file.size > 10 * 1024 * 1024;
+                  return !validType;
                 });
                 if (invalid) {
-                  setError('Choose PDF or DOCX files up to 10 MB each.');
+                  setError('Choose PDF or DOCX files only.');
                   event.target.value = '';
                   return;
                 }
@@ -227,7 +288,7 @@ export default function LeaveApplicationWizard({ currentUser, leaveTypes, balanc
               <div><dt>Leave type</dt><dd>{selectedType?.name || '-'}</dd></div>
               <div><dt>Dates</dt><dd>{form.start_date || '-'} to {form.end_date || '-'}</dd></div>
               <div><dt>Number of days</dt><dd>{days}</dd></div>
-              <div><dt>Handover</dt><dd>{handoverRequired ? `${colleagues.find((item) => String(item.id) === String(form.handover_user_id))?.name || 'Not selected'} · pending acceptance` : 'Not required'}</dd></div>
+              <div><dt>Handover</dt><dd>{handoverRequired ? `${availableColleagues.find((item) => String(item.id) === String(form.handover_user_id))?.name || 'Not selected'} · pending acceptance` : 'Not required'}</dd></div>
               {reportRequired && <div><dt>Full report</dt><dd>{handoverReportSubmitted ? 'Submitted' : 'Required before leave submission'}</dd></div>}
             </dl>
             <label>Contact phone<input value={form.contact_phone} onChange={(event) => update('contact_phone', event.target.value)} required /></label>

@@ -38,6 +38,7 @@ class Config:
     TRUSTED_PROXY_HOPS = int(os.environ.get("TRUSTED_PROXY_HOPS", "0"))
     ADMIN_EMAIL = os.environ.get("ADMIN_EMAIL")
     TIMEZONE = os.environ.get("TIMEZONE", "Africa/Nairobi")
+    MQ_URL = os.environ.get("MQ_URL", "amqp://guest:guest@rabbitmq:5672/%2f")
 
     OTP_STORE_PLAINTEXT = False
 
@@ -48,6 +49,7 @@ class Config:
     ONFON_API_KEY = os.environ.get("ONFON_API_KEY")
     ONFON_CLIENT_ID = os.environ.get("ONFON_CLIENT_ID")
     ONFON_SENDER_ID = os.environ.get("ONFON_SENDER_ID") or "OkoaFloat"
+    LEAVE_SMS_WEBHOOK_TOKEN = os.environ.get("LEAVE_SMS_WEBHOOK_TOKEN")
 
     # SMTP settings for OTP email fallback.
     MAIL_SERVER = os.environ.get("MAIL_SERVER", "smtp.gmail.com")

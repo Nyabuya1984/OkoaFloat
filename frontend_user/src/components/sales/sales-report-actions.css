@@ -1,0 +1,408 @@
+.sales-action-section {
+  display: grid;
+  gap: 14px;
+  margin-top: 20px;
+  padding: 18px;
+  border: 1px solid #eae3dc;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.sales-action-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.sales-action-summary span {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #fcf4ed;
+  color: #783a12;
+  font-size: 12px;
+}
+
+.sales-action-summary strong {
+  margin-right: 4px;
+}
+
+.sales-action-filter {
+  display: grid;
+  width: min(100%, 280px);
+  gap: 6px;
+  color: #783a12;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.sales-action-filter select,
+.sales-action-edit input,
+.sales-action-edit textarea {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 9px 10px;
+  border: 1px solid #e0d7cf;
+  border-radius: 8px;
+  background: #fff;
+  color: #783a12;
+}
+
+.sales-action-list {
+  display: grid;
+  gap: 12px;
+}
+
+.sales-action-card {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid #eee5de;
+  border-radius: 10px;
+  background: #fdfbf9;
+}
+
+.sales-action-card-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sales-action-card-heading > div {
+  display: grid;
+  gap: 4px;
+}
+
+.sales-action-card-heading small {
+  color: #76695f;
+}
+
+.sales-action-status {
+  flex: 0 0 auto;
+  padding: 5px 9px;
+  border-radius: 999px;
+  background: #fff1df;
+  color: #88530b;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.sales-action-status.is-upcoming,
+.sales-action-status.is-completed,
+.sales-action-status.is-approved {
+  background: #e8f5ed;
+  color: #23603c;
+}
+
+.sales-action-status.is-cancelled,
+.sales-action-status.is-rejected {
+  background: #f3eeee;
+  color: #6b5555;
+}
+
+.sales-action-status.is-unscheduled,
+.sales-action-status.is-open,
+.sales-action-status.is-pending {
+  background: #fff1df;
+  color: #88530b;
+}
+
+.sales-action-card dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0;
+}
+
+.sales-action-card dl > div {
+  display: grid;
+  gap: 3px;
+}
+
+.sales-action-card dt {
+  color: #77685d;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.sales-action-card dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.sales-action-edit {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 10px;
+}
+
+.sales-action-edit label {
+  display: grid;
+  flex: 1 1 180px;
+  gap: 5px;
+  color: #783a12;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.sales-action-edit textarea {
+  min-height: 40px;
+  resize: vertical;
+}
+
+.sales-appointment-reminder-settings {
+  margin-bottom: 16px;
+}
+
+.sales-appointment-reminder-settings .admin-form {
+  display: grid;
+  grid-template-columns: minmax(220px, 1.1fr) repeat(2, minmax(230px, 1fr)) auto;
+  align-items: center;
+  gap: 16px 24px;
+}
+
+.sales-appointment-reminder-settings .admin-form label {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+}
+
+.sales-appointment-reminder-settings .sales-reminder-time-setting {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+}
+
+.sales-appointment-reminder-settings .sales-reminder-time-setting small {
+  color: #b43e00;
+  font-size: 12px;
+}
+
+.sales-appointment-reminder-settings .sales-reminder-setting-toggle {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.sales-appointment-reminder-settings .sales-reminder-setting-toggle span {
+  line-height: 1.4;
+}
+
+.sales-appointment-reminder-settings .admin-form > button {
+  justify-self: end;
+  align-self: center;
+  white-space: nowrap;
+}
+
+.sales-reminder-settings-retry {
+  margin-bottom: 12px;
+}
+
+.sales-appointment-reminder-settings .sales-reminder-setting-toggle input[role="switch"] {
+  appearance: none;
+  position: relative;
+  width: 38px;
+  height: 22px;
+  min-height: 22px;
+  margin: 0;
+  padding: 0;
+  flex: 0 0 auto;
+  border: 1px solid #a99a8d;
+  border-radius: 999px;
+  background: #d7cec7;
+  cursor: pointer;
+  transition: background-color .15s ease, border-color .15s ease;
+}
+
+.sales-appointment-reminder-settings .sales-reminder-setting-toggle input[role="switch"]::before {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform .15s ease;
+}
+
+.sales-appointment-reminder-settings .sales-reminder-setting-toggle input[role="switch"]:checked {
+  border-color: #ef6c00;
+  background: #ef6c00;
+}
+
+.sales-appointment-reminder-settings .sales-reminder-setting-toggle input[role="switch"]:checked::before {
+  transform: translateX(16px);
+}
+
+.sales-appointment-reminder-settings .sales-reminder-setting-toggle input[role="switch"]:focus-visible {
+  outline: 3px solid rgba(237, 122, 22, .25);
+  outline-offset: 2px;
+}
+
+.sales-appointment-reminder-settings input[type="time"] {
+  padding: 9px 10px;
+  border: 1px solid #e0d7cf;
+  border-radius: 8px;
+}
+
+@media (max-width: 1050px) {
+  .sales-appointment-reminder-settings .admin-form {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 620px) {
+  .sales-appointment-reminder-settings .admin-form {
+    grid-template-columns: 1fr;
+  }
+
+  .sales-appointment-reminder-settings .admin-form > button {
+    justify-self: stretch;
+  }
+}
+
+.sales-appointment-reminder-override {
+  flex: 1 1 100%;
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid #e0d7cf;
+  border-radius: 8px;
+}
+
+.sales-appointment-reminder-override legend {
+  padding: 0 5px;
+  color: #783a12;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.sales-reminder-checkbox {
+  display: flex !important;
+  flex: 0 1 auto !important;
+  align-items: center;
+  gap: 8px !important;
+}
+
+.sales-reminder-checkbox input {
+  width: auto;
+}
+
+.sales-reminder-fields {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.sales-reminder-fields label {
+  flex: 1 1 180px;
+}
+
+.sales-action-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.sales-appointment-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.sales-appointment-table {
+  width: 100%;
+  min-width: 960px;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.sales-appointment-table th,
+.sales-appointment-table td {
+  padding: 10px;
+  border: 1px solid #eee5de;
+  text-align: left;
+  vertical-align: top;
+}
+
+.sales-appointment-table th {
+  background: #faf6f2;
+  color: #783a12;
+  font-size: 11px;
+}
+
+.sales-appointment-table td {
+  color: #4e4540;
+}
+
+.sales-appointment-table td strong,
+.sales-appointment-table td small {
+  display: block;
+}
+
+.sales-appointment-table td small {
+  margin-top: 3px;
+  color: #76695f;
+}
+
+.sales-appointment-actions {
+  min-width: 280px;
+}
+
+.sales-appointment-actions > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sales-appointment-actions button {
+  white-space: nowrap;
+}
+
+.sales-appointment-details {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 18px;
+  margin: 0;
+  padding: 12px;
+  border: 1px solid #eee5de;
+  border-radius: 8px;
+  background: #fff;
+}
+
+.sales-appointment-details > div {
+  display: grid;
+  gap: 3px;
+}
+
+.sales-appointment-details dt {
+  color: #77685d;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.sales-appointment-details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.sales-action-followup {
+  border-top: 1px solid #eee5de;
+  padding-top: 12px;
+}
+
+@media (max-width: 720px) {
+  .sales-action-card dl {
+    grid-template-columns: 1fr;
+  }
+
+  .sales-action-card-heading {
+    flex-direction: column;
+  }
+
+  .sales-appointment-details {
+    grid-template-columns: 1fr;
+  }
+}

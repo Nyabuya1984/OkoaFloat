@@ -6,6 +6,7 @@ import {
   AgentLocationTracker,
   ClientRegistrationPage,
   LiveLocationDashboard,
+  LocationSharingAdminPanel,
 } from './OrganizationPages';
 
 window.IS_REACT_ACT_ENVIRONMENT = true;
@@ -13,6 +14,7 @@ window.IS_REACT_ACT_ENVIRONMENT = true;
 jest.mock('../services/organizationApi', () => ({
   organizationApi: {
     getAgentLocationTrackingStatus: jest.fn(),
+    updateAgentLocationPermissionStatus: jest.fn(),
     pingLocation: jest.fn(),
     registerClient: jest.fn(),
     getLiveLocations: jest.fn(),
@@ -25,19 +27,20 @@ jest.mock('../services/organizationApi', () => ({
 
 jest.mock('react-leaflet', () => ({
   CircleMarker: () => null,
-  MapContainer: () => null,
+  MapContainer: ({ children, ...props }) => <div aria-label={props['aria-label']}>{children}</div>,
   Polyline: () => null,
   Popup: () => null,
   TileLayer: () => null,
-  useMap: () => ({ fitBounds: jest.fn() }),
+  Tooltip: () => null,
+  useMap: () => ({ fitBounds: jest.fn(), setView: jest.fn() }),
 }));
 
-const mountTracker = async (isFieldAgent) => {
+const mountTracker = async (isFieldAgent, enabled = true) => {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
   await act(async () => {
-    root.render(<AgentLocationTracker isFieldAgent={isFieldAgent} />);
+    root.render(<AgentLocationTracker isFieldAgent={isFieldAgent} enabled={enabled} />);
     await Promise.resolve();
   });
   await act(async () => { await Promise.resolve(); });
@@ -47,6 +50,7 @@ const mountTracker = async (isFieldAgent) => {
 beforeEach(() => {
   window.sessionStorage.clear();
   organizationApi.getAgentLocationTrackingStatus.mockReset();
+  organizationApi.updateAgentLocationPermissionStatus.mockReset().mockResolvedValue({});
   organizationApi.pingLocation.mockReset().mockResolvedValue({});
   organizationApi.registerClient.mockReset().mockResolvedValue({ name: 'Test Client' });
   organizationApi.getLiveLocations.mockReset().mockResolvedValue({
@@ -67,6 +71,10 @@ beforeEach(() => {
       })),
     },
   });
+  Object.defineProperty(navigator, 'permissions', {
+    configurable: true,
+    value: undefined,
+  });
 
 });
 
@@ -75,11 +83,20 @@ test('automatically sends a location when the system schedule is active', async 
   const { container, root } = await mountTracker(true);
 
   expect(organizationApi.getAgentLocationTrackingStatus).toHaveBeenCalledTimes(1);
+  expect(organizationApi.updateAgentLocationPermissionStatus).toHaveBeenCalledWith(
+    'granted',
+    expect.any(AbortSignal),
+  );
   expect(organizationApi.pingLocation).toHaveBeenCalledWith({
     latitude: -1.2864,
     longitude: 36.8172,
     accuracy_meters: 12,
   }, expect.any(AbortSignal));
+  expect(navigator.geolocation.getCurrentPosition).toHaveBeenCalledWith(
+    expect.any(Function),
+    expect.any(Function),
+    { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 },
+  );
   expect(window.sessionStorage.getItem('okoa_location_tracking')).toBe('enabled');
 
   await act(async () => root.unmount());
@@ -96,6 +113,22 @@ test('does not request or send locations for non-field agents', async () => {
   container.remove();
 });
 
+test('does not request or send locations when the user turns sharing off', async () => {
+  const { container, root } = await mountTracker(true, false);
+
+  expect(organizationApi.getAgentLocationTrackingStatus).not.toHaveBeenCalled();
+  expect(navigator.geolocation.getCurrentPosition).not.toHaveBeenCalled();
+  expect(organizationApi.pingLocation).not.toHaveBeenCalled();
+  expect(organizationApi.updateAgentLocationPermissionStatus).toHaveBeenCalledWith(
+    'disabled',
+    expect.any(AbortSignal),
+  );
+  expect(container.textContent).toContain('Live location sharing is off.');
+
+  await act(async () => root.unmount());
+  container.remove();
+});
+
 test('does not request GPS outside the system schedule', async () => {
   organizationApi.getAgentLocationTrackingStatus.mockResolvedValue({ enabled: false });
   const { container, root } = await mountTracker(true);
@@ -103,6 +136,63 @@ test('does not request GPS outside the system schedule', async () => {
   expect(organizationApi.getAgentLocationTrackingStatus).toHaveBeenCalledTimes(1);
   expect(navigator.geolocation.getCurrentPosition).not.toHaveBeenCalled();
   expect(organizationApi.pingLocation).not.toHaveBeenCalled();
+
+  await act(async () => root.unmount());
+  container.remove();
+});
+
+test('reports when a field agent has denied browser location access', async () => {
+  organizationApi.getAgentLocationTrackingStatus.mockResolvedValue({ enabled: false });
+  Object.defineProperty(navigator, 'permissions', {
+    configurable: true,
+    value: {
+      query: jest.fn().mockResolvedValue({ state: 'denied' }),
+    },
+  });
+  const { container, root } = await mountTracker(true);
+
+  expect(organizationApi.updateAgentLocationPermissionStatus).toHaveBeenCalledWith(
+    'denied',
+    expect.any(AbortSignal),
+  );
+  expect(navigator.geolocation.getCurrentPosition).not.toHaveBeenCalled();
+
+  await act(async () => root.unmount());
+  container.remove();
+});
+
+test('shows enabled and disabled field agent tracking status for managers', async () => {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+
+  await act(async () => root.render(
+    <LocationSharingAdminPanel
+      agents={[
+        {
+          user_id: 1,
+          name: 'Enabled Agent',
+          department: 'Sales & Marketing',
+          sharing_enabled: true,
+          sharing_status: 'stale',
+        },
+        {
+          user_id: 2,
+          name: 'Disabled Agent',
+          department: 'Sales & Marketing',
+          sharing_enabled: false,
+          sharing_status: 'off',
+          scheduled_enabled: false,
+        },
+      ]}
+      updatedAt="2026-11-23T08:00:00"
+    />,
+  ));
+
+  expect(container.textContent).toContain('1 enabled · 1 disabled.');
+  expect(container.textContent).toContain('Enabled · awaiting location');
+  expect(container.textContent).toContain('Disabled · outside schedule');
+  expect(organizationApi.getLiveLocations).not.toHaveBeenCalled();
 
   await act(async () => root.unmount());
   container.remove();
@@ -137,6 +227,25 @@ test('refreshes live positions if the authenticated stream stops sending updates
   jest.useRealTimers();
 });
 
+test('combined agent controls expand to the available page width', async () => {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+
+  await act(async () => {
+    root.render(<LiveLocationDashboard hideMap />);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  const controls = container.querySelector('[aria-label="Agent movement history"]').parentElement;
+  expect(controls.style.maxWidth).toBe('none');
+  expect(controls.style.width).toBe('100%');
+
+  await act(async () => root.unmount());
+  container.remove();
+});
+
 test('marks agent-opted active visits on the supervisor location view', async () => {
   organizationApi.getLiveLocations.mockResolvedValue({
     agents: [{
@@ -165,6 +274,84 @@ test('marks agent-opted active visits on the supervisor location view', async ()
 
   expect(container.textContent).toContain('Active field visit · sharing now');
   expect(organizationApi.getLiveLocations).toHaveBeenCalledTimes(1);
+
+  await act(async () => root.unmount());
+  container.remove();
+});
+
+test('opens a separate history map with independent playback controls for each representative', async () => {
+  const firstPointTime = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  const secondPointTime = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+  const trail = [
+    { latitude: -1.2864, longitude: 36.8172, recorded_at: firstPointTime },
+    { latitude: -1.2764, longitude: 36.8272, recorded_at: secondPointTime },
+  ];
+  organizationApi.getLiveLocations.mockResolvedValue({
+    agents: [
+      {
+        user_id: 11,
+        name: 'Agent One',
+        department: 'Sales & Marketing',
+        latitude: -1.2864,
+        longitude: 36.8172,
+        trail,
+      },
+      {
+        user_id: 12,
+        name: 'Agent Two',
+        department: 'Sales & Marketing',
+        latitude: -1.2864,
+        longitude: 36.8172,
+        trail,
+      },
+    ],
+    refreshed_at: new Date().toISOString(),
+  });
+  organizationApi.getAgentLocationTrail.mockResolvedValue({ trail });
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+
+  await act(async () => {
+    root.render(<LiveLocationDashboard />);
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+
+  const openButtons = [...container.querySelectorAll('button')]
+    .filter((button) => button.textContent === 'Open history map');
+  expect(openButtons).toHaveLength(2);
+  await act(async () => {
+    Simulate.click(openButtons[0]);
+    await Promise.resolve();
+  });
+  await act(async () => {
+    Simulate.click(openButtons[1]);
+    await Promise.resolve();
+  });
+
+  const firstHistory = container.querySelector('#agent-location-history-11');
+  const secondHistory = container.querySelector('#agent-location-history-12');
+  expect(firstHistory.getAttribute('aria-label')).toBe('Agent One movement history');
+  expect(secondHistory.getAttribute('aria-label')).toBe('Agent Two movement history');
+  expect(organizationApi.getAgentLocationTrail).toHaveBeenCalledTimes(2);
+  expect(container.querySelector('a[href*="maps.google.com"]')).toBeNull();
+  expect(container.querySelector('[aria-label="Agent One travel trail"]')).toBeNull();
+  expect(firstHistory.querySelector('[aria-label="Agent One historical location playback"]')).not.toBeNull();
+  expect(secondHistory.querySelector('[aria-label="Agent Two historical location playback"]')).not.toBeNull();
+
+  const firstPlayButton = firstHistory.querySelector('[aria-label="Play Agent One location playback"]');
+  const secondPlayButton = secondHistory.querySelector('[aria-label="Play Agent Two location playback"]');
+  await act(async () => Simulate.click(firstPlayButton));
+  expect(firstHistory.querySelector('[aria-label="Pause Agent One location playback"]')).not.toBeNull();
+  expect(secondPlayButton).not.toBeNull();
+  expect(secondHistory.querySelector('[aria-label="Pause Agent Two location playback"]')).toBeNull();
+
+  const firstSpeed = firstHistory.querySelector('[aria-label="Playback speed for Agent One"]');
+  const secondSpeed = secondHistory.querySelector('[aria-label="Playback speed for Agent Two"]');
+  await act(async () => Simulate.change(firstSpeed, { target: { value: '5' } }));
+  expect(firstSpeed.value).toBe('5');
+  expect(secondSpeed.value).toBe('1');
 
   await act(async () => root.unmount());
   container.remove();

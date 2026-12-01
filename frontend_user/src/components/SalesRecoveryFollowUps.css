@@ -1,0 +1,341 @@
+.sales-recovery-follow-ups {
+  display: grid;
+  gap: 18px;
+  margin: 18px 0;
+}
+
+.sales-recovery-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 22px 24px;
+  border: 1px solid #eadfd5;
+  border-radius: 14px;
+  background: linear-gradient(120deg, #fff 0%, #fff8f1 100%);
+  box-shadow: 0 5px 16px rgba(95, 55, 24, .05);
+}
+
+.sales-recovery-heading h3 {
+  margin: 4px 0 8px;
+  color: #783a12;
+  font-size: 21px;
+}
+
+.sales-recovery-heading > div > p:last-child {
+  max-width: 760px;
+  margin: 0;
+  color: #765a47;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.sales-recovery-count {
+  flex: 0 0 auto;
+  padding: 8px 13px;
+  border-radius: 999px;
+  color: #873c0c;
+  background: #fff0e2;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.sales-recovery-list {
+  display: grid;
+  gap: 18px;
+}
+
+.sales-recovery-task {
+  display: grid;
+  gap: 18px;
+  padding: 22px 24px;
+  border: 1px solid #e8ded4;
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 5px 16px rgba(95, 55, 24, .06);
+}
+
+.sales-recovery-task-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+}
+
+.sales-recovery-task-kicker {
+  color: #a95314;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+}
+
+.sales-recovery-task-header h4 {
+  margin: 5px 0;
+  color: #57351f;
+  font-size: 18px;
+}
+
+.sales-recovery-task-header p {
+  margin: 0;
+  color: #765a47;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.sales-recovery-status {
+  flex: 0 0 auto;
+  padding: 7px 10px;
+  border-radius: 999px;
+  color: #873c0c;
+  background: #fff0e2;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.sales-recovery-task-details {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(160px, 1fr));
+  gap: 12px;
+}
+
+.sales-recovery-task-details > div {
+  display: grid;
+  gap: 5px;
+  padding: 12px 14px;
+  border: 1px solid #f0e7df;
+  border-radius: 10px;
+  background: #fdfaf7;
+}
+
+.sales-recovery-task-details span {
+  color: #806b5b;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.sales-recovery-task-details strong {
+  color: #57351f;
+  font-size: 13px;
+}
+
+.sales-recovery-missing {
+  display: grid;
+  gap: 10px;
+  padding: 16px 18px;
+  border: 1px solid #f1dfcf;
+  border-radius: 11px;
+  background: #fffaf5;
+}
+
+.sales-recovery-missing h5 {
+  margin: 0;
+  color: #783a12;
+  font-size: 13px;
+}
+
+.sales-recovery-missing ul {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sales-recovery-missing li {
+  padding: 7px 10px;
+  border: 1px solid #f0d7c2;
+  border-radius: 999px;
+  color: #70401e;
+  background: #fff;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.sales-recovery-missing > p {
+  margin: 0;
+  color: #765a47;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.sales-recovery-missing .sales-recovery-note {
+  padding-top: 8px;
+  border-top: 1px solid #f1dfcf;
+}
+
+.sales-recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.sales-recovery-send-button {
+  min-height: 40px;
+  padding: 9px 15px;
+  border: 1px solid #dc5d0c;
+  border-radius: 8px;
+  color: #fff;
+  background: linear-gradient(135deg, #f5781a, #e65d08);
+  box-shadow: 0 4px 10px rgba(193, 77, 12, .18);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.sales-recovery-send-button:hover:not(:disabled),
+.sales-recovery-send-button:focus-visible {
+  filter: brightness(.96);
+  outline: 3px solid rgba(193, 77, 12, .2);
+  outline-offset: 2px;
+}
+
+.sales-recovery-send-button:disabled {
+  cursor: not-allowed;
+  opacity: .55;
+  box-shadow: none;
+}
+
+.sales-recovery-form {
+  display: grid;
+  gap: 18px;
+  padding-top: 18px;
+  border-top: 1px solid #eee4db;
+}
+
+.sales-recovery-form fieldset {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  margin: 0;
+  padding: 16px;
+  border: 1px solid #e8ded4;
+  border-radius: 11px;
+  background: #fdfbf9;
+}
+
+.sales-recovery-form legend {
+  padding: 0 7px;
+  color: #783a12;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.sales-recovery-form fieldset > p {
+  margin: 0;
+  color: #765a47;
+  font-size: 12px;
+}
+
+.sales-recovery-document-grid,
+.sales-recovery-witness-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.sales-recovery-document-grid label {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-height: 46px;
+  padding: 12px;
+  border: 1px solid #ece3dc;
+  border-radius: 9px;
+  color: #57351f;
+  background: #fff;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.sales-recovery-document-grid input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  margin: 0;
+  flex: 0 0 auto;
+  accent-color: #ed7a16;
+}
+
+.sales-recovery-witness-grid label,
+.sales-recovery-notes {
+  display: grid;
+  gap: 7px;
+  color: #783a12;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.sales-recovery-witness-grid input,
+.sales-recovery-notes textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 40px;
+  padding: 9px 11px;
+  border: 1px solid #ded4cb;
+  border-radius: 8px;
+  color: #57351f;
+  background: #fff;
+  font: inherit;
+}
+
+.sales-recovery-notes textarea {
+  min-height: 88px;
+  resize: vertical;
+}
+
+.sales-recovery-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.sales-recovery-form-actions span {
+  color: #806b5b;
+  font-size: 11px;
+}
+
+.sales-recovery-empty {
+  display: grid;
+  justify-items: center;
+  gap: 7px;
+  padding: 38px 20px;
+  border: 1px dashed #e2d4c8;
+  border-radius: 12px;
+  color: #765a47;
+  background: #fff;
+  text-align: center;
+}
+
+.sales-recovery-empty strong {
+  color: #783a12;
+  font-size: 16px;
+}
+
+@media (max-width: 640px) {
+  .sales-recovery-heading,
+  .sales-recovery-task-header {
+    flex-direction: column;
+  }
+
+  .sales-recovery-heading,
+  .sales-recovery-task {
+    padding: 18px;
+  }
+
+  .sales-recovery-task-details {
+    grid-template-columns: 1fr;
+  }
+
+  .sales-recovery-document-grid,
+  .sales-recovery-witness-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .sales-recovery-form-actions {
+    align-items: stretch;
+    flex-direction: column;
+  }
+}

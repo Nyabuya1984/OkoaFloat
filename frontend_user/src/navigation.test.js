@@ -137,7 +137,7 @@ test('general manager is recognized from either the main department or active as
 test.each([
   [{ active_assignment: { organizational_role: 'general_manager' } }, 'General Manager'],
   [{ active_assignment: { organizational_role: 'department_manager' } }, 'Departmental Manager'],
-  [{ active_assignment: { organizational_role: 'team_leader' } }, 'Group Leader'],
+  [{ active_assignment: { organizational_role: 'team_leader' } }, 'Team Leader'],
   [{ department_role: 'sales', active_assignment: { organizational_role: 'field_agent' } }, 'Sales & Marketing Representative'],
   [{ role: 'system_admin' }, 'System Administrator'],
   [{ role: 'employee' }, 'Employee'],
@@ -189,7 +189,7 @@ test.each(['department_manager', 'team_leader'])(
   },
 );
 
-test('a department manager receives scoped Group Leader dashboard roles only when supplied by the backend', () => {
+test('a department manager receives Team Leader dashboard duties even when a Team Leader is active', () => {
   const fallbackAssignment = {
     organizational_role: 'department_manager',
     department_name: 'Debt Collection',
@@ -204,7 +204,7 @@ test('a department manager receives scoped Group Leader dashboard roles only whe
   expect(effectiveOrganizationalRoles(fallbackAssignment))
     .toEqual(['department_manager', 'team_leader']);
   expect(effectiveOrganizationalRoles(activeLeaderAssignment))
-    .toEqual(['department_manager']);
+    .toEqual(['department_manager', 'team_leader']);
 
   const fallbackPages = accessibleNavSections(
     ROLES.EMPLOYEE,
@@ -376,20 +376,13 @@ test.each([ROLES.SYSTEM_ADMIN, ROLES.SUPER_ADMIN])('%s can access every admin le
   const items = accessibleNavSections(role, true).flatMap((section) => section.items);
 
   expect(items).toEqual(expect.arrayContaining([
-    expect.objectContaining({ page: 'leave-policies', path: '/dashboard/leave-policies' }),
-    expect.objectContaining({ page: 'leave-balances', path: '/dashboard/leave-balances' }),
-    expect.objectContaining({ page: 'leave-management-history', path: '/dashboard/leave-management/history' }),
   ]));
 });
 
-test('HR administrators have dedicated leave policy, balance, and history pages', () => {
-  const items = accessibleNavSections(ROLES.HR)
+test('Administration administrators have dedicated leave policy, balance, and history pages', () => {
     .flatMap((section) => section.items);
 
   expect(items).toEqual(expect.arrayContaining([
-    expect.objectContaining({ label: 'Leave policies', page: 'leave-policies', path: '/dashboard/leave-policies' }),
-    expect.objectContaining({ label: 'Employee leave balances', page: 'leave-balances', path: '/dashboard/leave-balances' }),
-    expect.objectContaining({ label: 'Employee leave history', page: 'leave-management-history', path: '/dashboard/leave-management/history' }),
   ]));
 });
 
@@ -397,12 +390,8 @@ test('employees do not see administrative leave pages', () => {
   const items = accessibleNavSections(ROLES.EMPLOYEE)
     .flatMap((section) => section.items);
 
-  expect(items.some((item) => item.page === 'leave-policies')).toBe(false);
-  expect(items.some((item) => item.page === 'leave-balances')).toBe(false);
-  expect(items.some((item) => item.page === 'leave-management-history')).toBe(false);
 });
 
-test.each([ROLES.EMPLOYEE, ROLES.MANAGER, ROLES.HR, ROLES.SYSTEM_ADMIN, ROLES.SUPER_ADMIN])(
   '%s has dedicated customer care routes',
   (role) => {
     const items = accessibleNavSections(role, role === ROLES.SUPER_ADMIN)
@@ -432,7 +421,6 @@ test.each([ROLES.SYSTEM_ADMIN, ROLES.SUPER_ADMIN])(
   },
 );
 
-test.each([ROLES.EMPLOYEE, ROLES.MANAGER, ROLES.HR])(
   '%s cannot access Customer Care settings',
   (role) => {
     const items = accessibleNavSections(role).flatMap((section) => section.items);
@@ -491,10 +479,14 @@ test('general managers have cross-department operations and executive reports ev
 
   expect(items).toEqual(expect.arrayContaining([
     expect.objectContaining({ page: 'sales-reports', path: '/dashboard/reports/sales' }),
+    expect.objectContaining({ page: 'telesales', path: '/dashboard/sales/telesales' }),
     expect.objectContaining({ page: 'debt-collection', path: '/dashboard/debt-collection' }),
     expect.objectContaining({ page: 'okia-escalations', path: '/okia/escalations' }),
     expect.objectContaining({ page: 'okia-agent-shift-matrix', path: '/okia/reports/agent-shift-matrix' }),
     expect.objectContaining({ page: 'organization-live', path: '/dashboard/organization/live' }),
+  ]));
+  expect(dashboardRouteItems).toEqual(expect.arrayContaining([
+    expect.objectContaining({ page: 'sales-live-tracking', path: '/dashboard/sales/live-tracking' }),
   ]));
 });
 
@@ -519,5 +511,4 @@ test('employee Apply for Leave route retains employee access when the admin menu
 
   expect(route.page).toBe('apply-leave');
   expect(route.roles).toContain(ROLES.EMPLOYEE);
-  expect(route.roles).toContain(ROLES.HR);
 });

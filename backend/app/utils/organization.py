@@ -15,7 +15,7 @@ from app.models import (
     User,
     UserRole,
 )
-from app.utils.rbac import is_hr_admin, is_system_admin
+from app.utils.rbac import is_system_admin
 
 
 ORGANIZATIONAL_ROLES = {
@@ -63,7 +63,7 @@ def get_active_assignment(user_id):
 
 
 def has_active_group_leader(department_id):
-    """Whether a department currently has an approved, active Group Leader."""
+    """Whether a department currently has an approved, active Team Leader."""
     if department_id is None:
         return False
     now = datetime.utcnow()
@@ -87,7 +87,7 @@ def has_active_group_leader(department_id):
 
 
 def is_group_leader_substitute(user, department_id=None):
-    """Allow a department manager GL duties only while that department has no active GL."""
+    """Allow department managers to perform Team Leader duties in their department."""
     if (
         not user
         or not user.is_currently_active()
@@ -106,7 +106,7 @@ def is_group_leader_substitute(user, department_id=None):
         )
     ):
         return False
-    return not has_active_group_leader(assignment.department_id)
+    return True
 
 
 def effective_organizational_roles(user, assignment=None):
@@ -115,7 +115,10 @@ def effective_organizational_roles(user, assignment=None):
     if not assignment:
         return []
     roles = [assignment.organizational_role]
-    if is_group_leader_substitute(user, assignment.department_id):
+    if (
+        assignment.organizational_role == "department_manager"
+        or is_group_leader_substitute(user, assignment.department_id)
+    ) and "team_leader" not in roles:
         roles.append("team_leader")
     return roles
 
@@ -161,7 +164,7 @@ def update_assignment_role(user, role_name, organizational_role=None):
             department_name=_department_name(user),
             organizational_role=organizational_role,
             organizational_role_id=organizational_role_record.id,
-            started_at=datetime.utcnow(),
+            started_at=datetime.utcnow().replace(microsecond=0),
         )
         db.session.add(assignment)
     assignment.organizational_role = organizational_role
@@ -186,30 +189,35 @@ def transition_department(user, department, role_name, organizational_role, acto
     organizational_role_record = _organizational_role_record(organizational_role)
     if role_name:
         role = Role.query.filter_by(name=role_name).one_or_none()
+        if role is None and role_name == "office_staff":
+            role = Role(name=role_name, level=ORGANIZATIONAL_ROLE_LEVELS["field_agent"])
+            db.session.add(role)
+            db.session.flush()
         if role is None:
             raise ValueError("department_role is not a configured operational role")
-        dept = department.name.lower() if department else ""
+        dept = department.name.casefold() if department else ""
+        is_sales_department = "sales" in dept or "marketing" in dept
+        is_debt_department = "debt" in dept or "collection" in dept
+        is_care_department = "care" in dept
         expected = {
-            "sales": "sales" in dept or "marketing" in dept,
-            "debt_collection": "debt" in dept,
-            "customer_care": "care" in dept,
+            "sales": is_sales_department,
+            "debt_collection": is_debt_department,
+            "customer_care": is_care_department,
+            "office_staff": not (
+                is_sales_department or is_debt_department or is_care_department
+            ),
         }
         if role_name not in expected or not expected[role_name]:
             raise ValueError("department_role does not match the selected department")
-    requires_operational_role = bool(
-        department
-        and department.name.casefold()
-        in {"sales & marketing", "debt collection", "customer care"}
-    )
-    if organizational_role == "field_agent" and role is None and requires_operational_role:
-        raise ValueError("Field agents must have one operational department role")
+    if organizational_role == "field_agent" and department is not None and role is None:
+        raise ValueError("Employees must have one role matching their department")
     validate_assignment_capacity(
         user.id,
         department.id if department else None,
         organizational_role,
     )
 
-    now = datetime.utcnow()
+    now = datetime.utcnow().replace(microsecond=0)
     # Lock the employee row so concurrent transfers cannot create parallel active assignments.
     db.session.execute(select(User.id).where(User.id == user.id).with_for_update())
     DepartmentAssignmentHistory.query.filter_by(
@@ -254,7 +262,7 @@ def may_assign_organizational_role(actor, organizational_role, department_id):
         return False
     if organizational_role == "general_manager":
         return is_system_admin(actor)
-    if is_system_admin(actor) or is_hr_admin(actor):
+    if is_system_admin(actor):
         return True
 
     assignment = get_active_assignment(actor.id)
@@ -360,7 +368,7 @@ def can_view_history(user_id, target_dept_id):
     assignment = get_active_assignment(user.id)
     if assignment and assignment.organizational_role == "general_manager":
         return True
-    if is_system_admin(user) or is_hr_admin(user):
+    if is_system_admin(user):
         return True
     if user.department_id == target_dept_id:
         return True
@@ -377,7 +385,7 @@ def can_view_history(user_id, target_dept_id):
 
 
 def can_manage_locations(user, target_department_id=None):
-    if is_system_admin(user) or is_hr_admin(user):
+    if is_system_admin(user):
         return True
     assignment = get_active_assignment(user.id) if user else None
     if assignment is None:
@@ -393,7 +401,7 @@ def can_manage_locations(user, target_department_id=None):
 
 
 def may_manage_transfers(actor, target):
-    if is_system_admin(actor) or is_hr_admin(actor):
+    if is_system_admin(actor):
         return True
     actor_assignment = get_active_assignment(actor.id) if actor else None
     target_assignment = get_active_assignment(target.id) if target else None
@@ -450,7 +458,7 @@ def validate_assignment_capacity(user_id, department_id, organizational_role):
         if conflict:
             raise ValueError("A General Manager is already assigned across the system.")
         return
-    if organizational_role not in {"department_manager", "team_leader"}:
+    if organizational_role != "department_manager":
         return
     conflict = (
         DepartmentAssignmentHistory.query
@@ -484,14 +492,6 @@ def assignment_capacity_conflict_message(error, department, organizational_role)
         )
     ):
         return f"Department {department.name} already has a Department Manager."
-    if (
-        organizational_role == "team_leader"
-        and (
-            "uq_active_team_leader_per_department" in error_text
-            or "active_team_leader_key" in error_text
-        )
-    ):
-        return f"Department {department.name} already has a Team Leader."
     return None
 
 

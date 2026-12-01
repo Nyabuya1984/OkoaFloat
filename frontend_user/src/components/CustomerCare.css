@@ -53,6 +53,164 @@
   border-bottom: 1px solid #f1efed;
 }
 
+.care-workspace-tabs {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  border-bottom: 1px solid #eadfd5;
+}
+
+.care-workspace-tabs button {
+  flex: 0 0 auto;
+  padding: 11px 15px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  color: #7d756e;
+  background: transparent;
+  cursor: pointer;
+  font: 700 12px Arial, sans-serif;
+}
+
+.care-workspace-tabs button.is-active {
+  border-bottom-color: #b94f10;
+  color: #783a12;
+}
+
+.care-crm-layout {
+  display: grid;
+  grid-template-columns: minmax(270px, .75fr) minmax(0, 1.25fr);
+  align-items: start;
+  gap: 16px;
+}
+
+.care-crm-editor,
+.care-crm-list {
+  min-width: 0;
+  padding: 18px;
+}
+
+.care-crm-editor .care-section-title {
+  margin-bottom: 16px;
+}
+
+.care-crm-editor .care-section-title h2 {
+  margin-top: 5px;
+}
+
+.care-crm-editor .care-form-grid {
+  padding-left: 0;
+}
+
+.care-campaign-layout {
+  grid-template-columns: minmax(290px, .9fr) minmax(0, 1.1fr);
+}
+
+.care-campaign-form {
+  display: grid;
+  gap: 14px;
+}
+
+.care-campaign-preview {
+  display: grid;
+  gap: 11px;
+  margin-top: 17px;
+  padding: 15px;
+  border: 1px solid #eee4db;
+  border-radius: 9px;
+  background: #fdfaf7;
+}
+
+.care-campaign-preview > strong {
+  color: #783a12;
+  font-size: 12px;
+}
+
+.care-campaign-preview article {
+  padding-top: 10px;
+  border-top: 1px solid #eee4db;
+}
+
+.care-campaign-preview article b {
+  color: #6b5b4c;
+  font-size: 11px;
+}
+
+.care-campaign-preview article p {
+  margin: 6px 0 0;
+  color: #75401d;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.care-campaign-preview > span {
+  color: #89827c;
+  font-size: 10px;
+}
+
+.care-segment-list {
+  display: grid;
+}
+
+.care-segment-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 15px 2px;
+  border-bottom: 1px solid #f1efed;
+}
+
+.care-segment-card > div:first-child {
+  min-width: 0;
+}
+
+.care-segment-card strong {
+  color: #783a12;
+  font-size: 13px;
+}
+
+.care-segment-card p {
+  margin: 5px 0;
+  color: #756d67;
+  font-size: 11px;
+}
+
+.care-segment-card span,
+.care-segment-preview .care-section-title span {
+  color: #89827c;
+  font-size: 10px;
+}
+
+.care-segment-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 6px;
+}
+
+.care-segment-preview {
+  display: grid;
+  gap: 12px;
+  margin-top: 17px;
+  padding-top: 16px;
+  border-top: 1px solid #f1efed;
+}
+
+.care-segment-preview .care-section-title {
+  align-items: center;
+  justify-content: space-between;
+  margin: 0;
+}
+
+.care-segment-preview .care-section-title h3 {
+  margin: 0;
+  color: #783a12;
+  font-size: 14px;
+}
+
+.care-segment-preview .care-primary-button {
+  justify-self: end;
+}
+
 .care-search {
   display: flex;
   min-width: min(310px, 100%);
@@ -123,6 +281,125 @@
   white-space: nowrap;
 }
 
+.care-sms-selection-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  border-bottom: 1px solid #f1efed;
+  background: #fdfaf7;
+}
+
+.care-sms-selection-toolbar label,
+.care-sms-consent {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #6a5d52;
+  font-size: 12px;
+}
+
+.care-sms-selection-toolbar input,
+.care-sms-consent input,
+.care-table td > input[type="checkbox"] {
+  width: 17px;
+  height: 17px;
+  accent-color: #c45608;
+}
+
+.care-sms-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: grid;
+  place-items: center;
+  padding: 18px;
+  background: rgba(32, 24, 18, .56);
+}
+
+.care-sms-dialog {
+  display: grid;
+  width: min(680px, 100%);
+  max-height: min(90vh, 760px);
+  gap: 14px;
+  overflow: auto;
+  padding: 22px;
+  border: 1px solid #eadfd4;
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 24px 70px rgba(32, 24, 18, .25);
+}
+
+.care-sms-dialog-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.care-sms-dialog-heading h2 {
+  margin: 4px 0;
+  color: #783a12;
+  font-size: 22px;
+}
+
+.care-sms-dialog-heading span,
+.care-sms-hint,
+.care-sms-preview > span {
+  color: #747474;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.care-sms-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.care-sms-preview,
+.care-sms-campaign-status {
+  display: grid;
+  gap: 9px;
+  padding: 13px;
+  border: 1px solid #eadfd4;
+  border-radius: 9px;
+  background: #fdfaf7;
+}
+
+.care-sms-preview > strong,
+.care-sms-campaign-status > strong {
+  color: #783a12;
+  font-size: 13px;
+}
+
+.care-sms-preview article {
+  display: grid;
+  gap: 5px;
+  padding: 10px;
+  border: 1px solid #eee6df;
+  border-radius: 7px;
+  background: white;
+}
+
+.care-sms-preview article b {
+  color: #783a12;
+  font-size: 12px;
+}
+
+.care-sms-preview article p {
+  margin: 0;
+  color: #51463d;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.care-sms-skipped {
+  color: #a33b2d;
+  font-size: 12px;
+}
+
 .care-table-scroll {
   width: 100%;
   overflow-x: auto;
@@ -150,6 +427,37 @@
   padding: 13px 14px;
   border-top: 1px solid #f1efed;
   color: #5d5d5d;
+}
+
+.care-customer-directory-table {
+  min-width: 1200px;
+  table-layout: fixed;
+}
+
+.care-customer-directory-table th,
+.care-customer-directory-table td {
+  padding: 8px 7px;
+  font-size: 11px;
+  line-height: 1.25;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.care-customer-directory-table th:nth-child(1) { width: 3%; }
+.care-customer-directory-table th:nth-child(2) { width: 15%; }
+.care-customer-directory-table th:nth-child(3) { width: 8%; }
+.care-customer-directory-table th:nth-child(4) { width: 10%; }
+.care-customer-directory-table th:nth-child(5) { width: 17%; }
+.care-customer-directory-table th:nth-child(6) { width: 9%; }
+.care-customer-directory-table th:nth-child(7) { width: 6%; }
+.care-customer-directory-table th:nth-child(8) { width: 9%; }
+.care-customer-directory-table th:nth-child(9) { width: 11%; }
+.care-customer-directory-table th:nth-child(10) { width: 12%; }
+
+.care-table th:last-child,
+.care-table td:last-child {
+  padding-right: 8px;
+  padding-left: 8px;
 }
 
 .care-table tbody tr:hover {
@@ -776,6 +1084,23 @@
 
 .care-call-button {
   min-height: 34px;
+}
+
+.care-crm-layout {
+  grid-template-columns: 1fr;
+}
+
+.care-campaign-layout {
+  grid-template-columns: 1fr;
+}
+
+.care-segment-card {
+  align-items: flex-start;
+}
+
+.care-segment-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 .care-detail-layout {
@@ -1884,5 +2209,116 @@
   .client-profile-lookup-review {
     align-items: flex-start;
     flex-direction: column;
+  }
+}
+
+.care-page-actions,
+.care-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.care-row-actions {
+  display: grid;
+  grid-template-columns: repeat(3, max-content);
+  gap: 3px;
+  min-width: 0;
+}
+
+.care-row-actions button {
+  padding: 0;
+  border: 0;
+  color: #783a12;
+  background: transparent;
+  cursor: pointer;
+  font: inherit;
+}
+
+.care-row-actions .care-row-action {
+  display: inline-flex;
+  min-height: 22px;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 4px;
+  border: 1px solid #eee4db;
+  border-radius: 6px;
+  color: #783a12;
+  background: #fff;
+  font-size: 9px;
+  font-weight: 700;
+  text-decoration: none;
+  transition: background .15s ease, border-color .15s ease, color .15s ease;
+}
+
+.care-row-actions .care-row-action:hover {
+  border-color: #dfc5ae;
+  color: #a84608;
+  background: #fff7ef;
+}
+
+.care-row-actions .care-row-action.care-danger-text {
+  color: #a23821;
+}
+
+.care-row-actions .care-row-action.care-danger-text:hover {
+  border-color: #edc7bf;
+  color: #922b19;
+  background: #fff4f1;
+}
+
+.care-bulk-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.care-row-actions .care-danger-text,
+.care-danger-button {
+  color: #a23821;
+}
+
+.care-bulk-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 14px;
+  border-bottom: 1px solid #f1efed;
+}
+
+.care-bulk-actions .care-secondary-button {
+  min-height: 34px;
+  padding: 0 10px;
+  font-size: 11px;
+}
+
+.care-sms-selection-toolbar .care-primary-button,
+.care-sms-selection-toolbar .care-secondary-button {
+  min-height: 34px;
+  padding: 0 11px;
+  font-size: 11px;
+}
+
+.care-customer-editor {
+  width: min(760px, 100%);
+}
+
+.care-customer-editor .care-form-grid {
+  padding-left: 0;
+}
+
+.care-customer-tags {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 650px) {
+  .care-page-actions {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .care-bulk-actions {
+    padding-right: 12px;
+    padding-left: 12px;
   }
 }

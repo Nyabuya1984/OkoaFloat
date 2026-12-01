@@ -135,6 +135,23 @@ export default function DebtCollectionTeamLeaderPanel() {
     }
   };
 
+  const downloadExcelTemplate = async () => {
+    try {
+      const response = await apiClient.get(
+        '/api/debt-collection/import/template.xlsx',
+        { responseType: 'blob' },
+      );
+      const url = URL.createObjectURL(response.data);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'debt-portfolio-template.xlsx';
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (downloadError) {
+      setError(errorMessage(downloadError) || 'Unable to download the Excel template.');
+    }
+  };
+
   const importReport = async () => {
     if (!importFile || saving) return;
     const formData = new FormData();
@@ -228,36 +245,18 @@ export default function DebtCollectionTeamLeaderPanel() {
     }
   };
 
-  const deleteLoan = async (loan) => {
-    if (!window.confirm(`Delete the loan record for ${loan.agent_name}? This is a soft delete and can be audited.`)) return;
+  const archiveLoan = async (loan) => {
+    if (!window.confirm(`Archive the loan record for ${loan.agent_name}? Its financial and collection history will be retained.`)) return;
     setDeletingLoanId(loan.id);
     setError('');
     setMessage('');
     try {
-      await apiClient.delete(`/api/debt-collection/loans/${loan.id}`);
-      setMessage(`Loan record for ${loan.agent_name} deleted.`);
+      await apiClient.post(`/api/debt-collection/loans/${loan.id}/archive`, {});
+      setMessage(`Loan record for ${loan.agent_name} archived.`);
       setSelectedLoans((current) => current.filter((id) => id !== loan.id));
       await loadData();
     } catch (deleteError) {
-      setError(errorMessage(deleteError) || 'Unable to delete this loan record.');
-    } finally {
-      setDeletingLoanId(null);
-    }
-  };
-
-  const permanentlyDeleteDuplicate = async (loan) => {
-    if (!loan.is_duplicate) return;
-    if (!window.confirm(`Permanently delete this duplicate loan entry for ${loan.agent_name}? This cannot be undone.`)) return;
-    setDeletingLoanId(loan.id);
-    setError('');
-    setMessage('');
-    try {
-      await apiClient.delete(`/api/debt-collection/loans/${loan.id}/permanent`);
-      setMessage(`Duplicate loan entry for ${loan.agent_name} permanently deleted.`);
-      setSelectedLoans((current) => current.filter((id) => id !== loan.id));
-      await loadData();
-    } catch (deleteError) {
-      setError(errorMessage(deleteError) || 'Unable to permanently delete this duplicate.');
+      setError(errorMessage(deleteError) || 'Unable to archive this loan record.');
     } finally {
       setDeletingLoanId(null);
     }
@@ -266,7 +265,7 @@ export default function DebtCollectionTeamLeaderPanel() {
   const openLoanForEdit = (loan) => {
     setEditingLoan({
       ...loan,
-      agent_msisdn: loan.agent_number || '',
+      agent_msisdn: loan.primary_phone || loan.agent_msisdn || loan.agent_number || '',
       location: loan.business_location || '',
       loan_amount: loan.loan_amount ?? '',
       amount_paid: loan.amount_paid ?? '0',
@@ -300,6 +299,7 @@ export default function DebtCollectionTeamLeaderPanel() {
               <button className="leave-secondary-button" type="button" onClick={() => importInput.current?.click()} disabled={saving}>Choose CSV / Excel</button>
               <button className="leave-primary-button" type="button" onClick={handleImportAction} disabled={saving}>{saving ? 'Importing…' : importFile ? 'Import portfolio' : 'Choose file to import'}</button>
               <button className="leave-secondary-button" type="button" onClick={downloadDebtCollectionTemplate}>Download CSV template</button>
+              <button className="leave-secondary-button" type="button" onClick={downloadExcelTemplate}>Download Excel template</button>
             </div>
             <div className="debt-export-actions">
               <button type="button" className="leave-secondary-button" onClick={() => downloadReport('csv')}>Export CSV</button>
@@ -382,8 +382,7 @@ export default function DebtCollectionTeamLeaderPanel() {
                     <td>{loan.agent_name}{loan.is_duplicate && <span className="debt-duplicate-badge">Duplicate</span>}</td><td>{loan.business_name}</td><td>{loan.collector_name || 'Unassigned'}</td><td>{money(loan.loan_balance)}</td><td>{loan.status}</td>
                     <td className="debt-action-cell debt-row-actions">
                       <button type="button" className="leave-secondary-button" onClick={() => openLoanForEdit(loan)}>Edit</button>
-                      <button type="button" className="leave-text-button" onClick={() => deleteLoan(loan)} disabled={deletingLoanId === loan.id}>{deletingLoanId === loan.id ? 'Deleting...' : 'Delete'}</button>
-                      {loan.is_duplicate && <button type="button" className="leave-text-button debt-permanent-delete-button" onClick={() => permanentlyDeleteDuplicate(loan)} disabled={deletingLoanId === loan.id}>{deletingLoanId === loan.id ? 'Deleting...' : 'Delete duplicate permanently'}</button>}
+                      <button type="button" className="leave-text-button" onClick={() => archiveLoan(loan)} disabled={deletingLoanId === loan.id}>{deletingLoanId === loan.id ? 'Archiving...' : 'Archive'}</button>
                     </td>
                   </tr>
                 )) : <tr><td colSpan="7">No accounts match the selected filters.</td></tr>}

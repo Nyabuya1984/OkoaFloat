@@ -23,6 +23,18 @@
       "sales_reports.*"
     ]
   },
+  "office_staff": {
+    "allow": [
+      "leave.apply"
+    ],
+    "deny": [
+      "customer_care.*",
+      "debt_collection.*",
+      "debt_collection.related.*",
+      "sales.*",
+      "sales_reports.*"
+    ]
+  },
   "sales": {
     "allow": [
       "sales.*",

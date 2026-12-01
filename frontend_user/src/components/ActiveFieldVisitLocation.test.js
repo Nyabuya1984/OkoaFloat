@@ -53,6 +53,11 @@ test('does not request location until the agent explicitly opts in', async () =>
     longitude: 36.8172,
     accuracy_meters: 12,
   }, undefined, 'active_visit');
+  expect(navigator.geolocation.getCurrentPosition).toHaveBeenCalledWith(
+    expect.any(Function),
+    expect.any(Function),
+    { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 },
+  );
   expect(container.textContent).toContain('Location sharing is ON');
 
   await act(async () => {
@@ -86,6 +91,24 @@ test('stops sharing when the field visit ends or the page session unmounts', asy
   });
   await act(async () => root.unmount());
   expect(organizationApi.setActiveFieldVisit).toHaveBeenLastCalledWith('stop', { keepalive: true });
+  container.remove();
+});
+
+test('master live-location toggle stops an active field visit', async () => {
+  const { container, root } = await mount({ enabled: true });
+
+  await act(async () => {
+    container.querySelector('button').click();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  expect(container.textContent).toContain('Location sharing is ON');
+
+  await act(async () => root.render(<ActiveFieldVisitLocation enabled={false} />));
+  expect(organizationApi.setActiveFieldVisit).toHaveBeenLastCalledWith('stop', { keepalive: false });
+  expect(container.textContent).toBe('');
+
+  await act(async () => root.unmount());
   container.remove();
 });
 

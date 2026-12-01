@@ -177,6 +177,20 @@ class LeavePolicy(db.Model):
     leave_type = db.relationship("LeaveType", backref=db.backref("policies", lazy=True))
 
 
+class LeaveWorkflowSetting(db.Model):
+    __tablename__ = "leave_workflow_settings"
+
+    id = db.Column(db.Integer, primary_key=True)
+    handover_threshold_days = db.Column(db.Integer, nullable=False, default=2)
+    handover_report_threshold_days = db.Column(db.Integer, nullable=False, default=3)
+    require_delegate_for_extended_leave = db.Column(
+        db.Boolean, nullable=False, default=True
+    )
+    updated_at = db.Column(
+        db.DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow
+    )
+
+
 class LeaveBalance(db.Model):
     __tablename__ = "leave_balances"
     __table_args__ = (db.UniqueConstraint("user_id", "leave_type_id", "year"),)
@@ -213,9 +227,11 @@ class LeaveRequest(db.Model):
     country = db.Column(db.String(80), nullable=True)
     postal_code = db.Column(db.String(20), nullable=True)
     handover_user_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    handover_status = db.Column(db.String(24), nullable=False, default="not_required")
     handover_name = db.Column(db.String(160), nullable=True)
     handover_statement = db.Column(db.Text, nullable=True)
     handover_agreed_at = db.Column(db.DateTime, nullable=True)
+    handover_sms_sent_at = db.Column(db.DateTime, nullable=True)
     handover_signature = db.Column(db.String(160), nullable=True)
     handover_signature_date = db.Column(db.Date, nullable=True)
     handover_report = db.Column(db.Text, nullable=True)
@@ -224,7 +240,18 @@ class LeaveRequest(db.Model):
         nullable=False,
         default="pending",
     )
+    archived_at = db.Column(db.DateTime, nullable=True)
+    archived_by = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
     workflow_state = db.Column(db.String(32), nullable=False, default="submitted", index=True)
+    approval_stage = db.Column(db.String(32), nullable=False, default="legacy")
+    department_manager_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    general_manager_id = db.Column(db.Integer, db.ForeignKey("users.id"), nullable=True)
+    department_manager_sms_sent_at = db.Column(db.DateTime, nullable=True)
+    general_manager_sms_sent_at = db.Column(db.DateTime, nullable=True)
+    final_sms_sent_at = db.Column(db.DateTime, nullable=True)
+    handover_sms_action_token_hash = db.Column(db.String(64), nullable=True)
+    department_manager_sms_action_token_hash = db.Column(db.String(64), nullable=True)
+    general_manager_sms_action_token_hash = db.Column(db.String(64), nullable=True)
     declaration_accepted = db.Column(db.Boolean, nullable=False, default=False)
     employee_signature = db.Column(db.String(160), nullable=True)
     declaration_date = db.Column(db.Date, nullable=True)
@@ -235,9 +262,9 @@ class LeaveRequest(db.Model):
     supervisor_signature = db.Column(db.String(160), nullable=True)
     supervisor_decision_date = db.Column(db.DateTime, nullable=True)
     supervisor_decision = db.Column(db.String(20), nullable=True)
-    hr_manager = db.Column(db.String(160), nullable=True)
-    hr_verification_date = db.Column(db.DateTime, nullable=True)
-    hr_verification_status = db.Column(db.String(32), nullable=True)
+    verification_manager = db.Column(db.String(160), nullable=True)
+    manager_verification_date = db.Column(db.DateTime, nullable=True)
+    manager_verification_status = db.Column(db.String(32), nullable=True)
     decision_comment = db.Column(db.Text, nullable=True)
     applied_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
     decided_at = db.Column(db.DateTime, nullable=True)
@@ -246,6 +273,8 @@ class LeaveRequest(db.Model):
     leave_type = db.relationship("LeaveType")
     approver = db.relationship("User", foreign_keys=[approver_id])
     handover_user = db.relationship("User", foreign_keys=[handover_user_id])
+    department_manager = db.relationship("User", foreign_keys=[department_manager_id])
+    general_manager = db.relationship("User", foreign_keys=[general_manager_id])
 
 
 class CompanyHoliday(db.Model):
@@ -266,6 +295,7 @@ class AuditLog(db.Model):
     action = db.Column(db.String(120), nullable=False)
     entity = db.Column(db.String(120), nullable=False)
     entity_id = db.Column(db.String(64), nullable=True)
+    channel = db.Column(db.String(16), nullable=False, default="SYSTEM")
     timestamp = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
     event_metadata = db.Column("metadata", db.JSON, nullable=True)
 
